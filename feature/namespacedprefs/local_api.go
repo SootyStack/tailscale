@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package localapi
+package namespacedprefs
 
 import (
 	"encoding/json"
@@ -11,25 +11,33 @@ import (
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/localapi"
 	"tailscale.com/util/httpm"
 )
 
-// serveServiceClientPrefs handles GET and POST /localapi/v0/prefs/service-clients. GET returns all of
-// the current profile's service client prefs. POST merges one [apitype.ServiceClientPrefRequest] into
-// the saved service client prefs and returns the full updated set.
-func (h *Handler) serveServiceClientPrefs(w http.ResponseWriter, r *http.Request) {
+func init() {
+	localapi.Register("prefs/service-clients", serveServiceClientPrefs)
+}
+
+// serveServiceClientPrefs handles GET and POST /localapi/v0/prefs/service-clients. GET returns all
+// of the current profile's service client prefs. POST merges one [apitype.ServiceClientPrefRequest]
+// into the saved service client prefs and returns the full updated set.
+func serveServiceClientPrefs(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
 	if !h.PermitRead {
 		http.Error(w, "service-clients access denied", http.StatusForbidden)
+		return
+	}
+	ext, ok := ipnlocal.GetExt[*extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured namespacedprefs extension", http.StatusInternalServerError)
 		return
 	}
 	var out ipn.ServiceClientPrefs
 	switch r.Method {
 	case httpm.GET:
 		var err error
-		if out, err = h.b.ServiceClientPrefs(); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(resJSON{Error: err.Error()})
+		if out, err = ext.serviceClientPrefs(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	case httpm.POST:
@@ -43,14 +51,12 @@ func (h *Handler) serveServiceClientPrefs(w http.ResponseWriter, r *http.Request
 			return
 		}
 		var err error
-		if out, err = h.b.SetServiceClientPref(req); err != nil {
+		if out, err = ext.setServiceClientPref(req); err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, ipnlocal.ErrInvalidServiceClientPref) {
+			if errors.Is(err, errInvalidServiceClientPref) {
 				status = http.StatusBadRequest
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			json.NewEncoder(w).Encode(resJSON{Error: err.Error()})
+			http.Error(w, err.Error(), status)
 			return
 		}
 	default:

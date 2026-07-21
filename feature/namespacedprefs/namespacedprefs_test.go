@@ -1,14 +1,45 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package ipnlocal
+package namespacedprefs
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"tailscale.com/ipn"
+	"tailscale.com/tsd"
+	"tailscale.com/tstest"
+	"tailscale.com/tstime"
+	"tailscale.com/types/logger"
 )
+
+// fakeBackend is a minimal [ipnext.SafeBackend] for tests. Only Clock and TailscaleVarRoot are
+// used by the extension; Sys is never called.
+type fakeBackend struct {
+	clock   tstime.Clock
+	varRoot string
+}
+
+func (f *fakeBackend) Sys() *tsd.System         { return nil }
+func (f *fakeBackend) Clock() tstime.Clock      { return f.clock }
+func (f *fakeBackend) TailscaleVarRoot() string { return f.varRoot }
+
+// newTestExtension returns an extension backed by a temp var root and a fixed test clock, with
+// its current profile set to pid.
+func newTestExtension(t *testing.T, pid ipn.ProfileID) *extension {
+	t.Helper()
+	e := &extension{
+		logf: logger.Discard,
+		sb: &fakeBackend{
+			clock:   tstest.NewClock(tstest.ClockOpts{Start: time.Now()}),
+			varRoot: t.TempDir(),
+		},
+		curPID: pid,
+	}
+	return e
+}
 
 type testNamespacedPref struct {
 	Name  string
@@ -40,8 +71,8 @@ func TestNamespacedPrefsStoreLoadSave(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backend := newTestBackend(t)
-			str, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns")
+			e := newTestExtension(t, "pid")
+			str, err := storeFor[testNamespacedPref](e, "test-ns")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,8 +97,8 @@ func TestNamespacedPrefsStoreLoadSave(t *testing.T) {
 
 func TestNamespacedPrefsStoreBehaviors(t *testing.T) {
 	t.Run("overwrite_replaces_value", func(t *testing.T) {
-		backend := newTestBackend(t)
-		str, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns")
+		e := newTestExtension(t, "pid")
+		str, err := storeFor[testNamespacedPref](e, "test-ns")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,12 +114,12 @@ func TestNamespacedPrefsStoreBehaviors(t *testing.T) {
 	})
 
 	t.Run("namespaces_isolated", func(t *testing.T) {
-		backend := newTestBackend(t)
-		nsA, err := newNamespacedPrefsStore[testNamespacedPref](backend, "ns-a")
+		e := newTestExtension(t, "pid")
+		nsA, err := storeFor[testNamespacedPref](e, "ns-a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		nsB, err := newNamespacedPrefsStore[testNamespacedPref](backend, "ns-b")
+		nsB, err := storeFor[testNamespacedPref](e, "ns-b")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,33 +137,12 @@ func TestNamespacedPrefsStoreBehaviors(t *testing.T) {
 		}
 	})
 
-	t.Run("profiles_isolated", func(t *testing.T) {
-		backend := newTestBackend(t)
-
-		str, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := str.save("k", testNamespacedPref{Value: "profile0"}); err != nil {
-			t.Fatal(err)
-		}
-
-		// Switch to a different profile; its store must not see profile0's data.
-		backend.pm.currentProfile = (&ipn.LoginProfile{ID: "id1"}).View()
-		str1, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, ok, _ := str1.load("k"); ok {
-			t.Error("second profile unexpectedly saw first profile's pref")
-		}
-	})
-
 	t.Run("no_var_root_uses_memory", func(t *testing.T) {
-		backend := newTestBackend(t)
-		backend.SetVarRoot("") // force the in-memory fallback
+		e := newTestExtension(t, "pid")
+		e.sb.(*fakeBackend).varRoot = "" // force the in-memory fallback
+		e.stores = nil                   // drop any cached store from setup
 
-		str, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns")
+		str, err := storeFor[testNamespacedPref](e, "test-ns")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,21 +154,10 @@ func TestNamespacedPrefsStoreBehaviors(t *testing.T) {
 		}
 	})
 
-	t.Run("evict_drops_cached_store", func(t *testing.T) {
-		backend := newTestBackend(t)
-		pid := backend.pm.CurrentProfile().ID()
-		if _, err := newNamespacedPrefsStore[testNamespacedPref](backend, "test-ns"); err != nil {
-			t.Fatal(err)
-		}
-
-		backend.mu.Lock()
-		defer backend.mu.Unlock()
-		if len(backend.namespacedPrefsStores) == 0 {
-			t.Fatal("setup: expected a cached store")
-		}
-		backend.evictNamespacedPrefsStoresLocked(pid)
-		if len(backend.namespacedPrefsStores) != 0 {
-			t.Errorf("cache not emptied after evict: %v", backend.namespacedPrefsStores)
+	t.Run("no_current_profile_errors", func(t *testing.T) {
+		e := newTestExtension(t, "") // no current profile
+		if _, err := storeFor[testNamespacedPref](e, "test-ns"); err != errNoCurrentProfile {
+			t.Errorf("want errNoCurrentProfile, got %v", err)
 		}
 	})
 }

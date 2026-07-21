@@ -1,11 +1,10 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package ipnlocal
+package namespacedprefs
 
 import (
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -49,15 +48,13 @@ func TestServiceClientPrefsSetAndGet(t *testing.T) {
 	ignoreLastUsed := cmpopts.IgnoreFields(ipn.ServiceClientPref{}, "LastUsed")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backend := newTestBackend(t)
-
+			e := newTestExtension(t, "pid")
 			for _, req := range tt.requests {
-				if _, err := backend.SetServiceClientPref(req); err != nil {
+				if _, err := e.setServiceClientPref(req); err != nil {
 					t.Fatal(err)
 				}
 			}
-
-			got, err := backend.ServiceClientPrefs()
+			got, err := e.serviceClientPrefs()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,39 +70,17 @@ func TestServiceClientPrefsSetAndGet(t *testing.T) {
 	}
 }
 
-func TestServiceClientPrefsPersistAcrossStoreReopen(t *testing.T) {
-	backend := newTestBackend(t)
-	if _, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Drop the cached store so the next read reopens the file from disk, proving persistence.
-	backend.mu.Lock()
-	backend.namespacedPrefsStores = nil
-	backend.mu.Unlock()
-
-	got, err := backend.ServiceClientPrefs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got["ssh:22"].Client != "terminal" {
-		t.Errorf("after reopen, got %v, want Client=terminal", got["ssh:22"])
-	}
-}
-
 func TestServiceClientPrefsEmptyKeyRejected(t *testing.T) {
-	backend := newTestBackend(t)
-	_, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Client: "terminal"})
-	if !errors.Is(err, ErrInvalidServiceClientPref) {
-		t.Errorf("want ErrInvalidServiceClientPref for empty key, got %v", err)
+	e := newTestExtension(t, "pid")
+	_, err := e.setServiceClientPref(apitype.ServiceClientPrefRequest{Client: "terminal"})
+	if !errors.Is(err, errInvalidServiceClientPref) {
+		t.Errorf("want errInvalidServiceClientPref for empty key, got %v", err)
 	}
 }
 
 func TestServiceClientPrefsNoCurrentProfileReturnsEmpty(t *testing.T) {
-	backend := newTestBackend(t)
-	backend.pm.currentProfile = (&ipn.LoginProfile{}).View() // no ID: logged out
-
-	got, err := backend.ServiceClientPrefs()
+	e := newTestExtension(t, "") // no current profile
+	got, err := e.serviceClientPrefs()
 	if err != nil {
 		t.Fatalf("want nil error for no current profile, got %v", err)
 	}
@@ -114,26 +89,27 @@ func TestServiceClientPrefsNoCurrentProfileReturnsEmpty(t *testing.T) {
 	}
 }
 
-func TestServiceClientPrefsEvictedForDeletedProfile(t *testing.T) {
-	backend := newTestBackend(t)
-	pid := backend.pm.CurrentProfile().ID()
+func TestServiceClientPrefsRepopulatedOnProfileSwitch(t *testing.T) {
+	e := newTestExtension(t, "pid0")
 
-	if _, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
+	// Save a pref for pid0.
+	if _, err := e.setServiceClientPref(apitype.ServiceClientPrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
 		t.Fatal(err)
 	}
-	// The store for this profile should now be cached.
-	backend.mu.Lock()
-	if len(backend.namespacedPrefsStores) == 0 {
-		backend.mu.Unlock()
-		t.Fatal("setup: expected a cached store")
+
+	// Switch to a different profile; it must not see pid0's data.
+	e.onChangeProfile((&ipn.LoginProfile{ID: "pid1"}).View(), ipn.PrefsView{}, false)
+	if got, _ := e.serviceClientPrefs(); len(got) != 0 {
+		t.Fatalf("pid1 unexpectedly saw pid0's prefs: %v", got)
 	}
-	// Evict as DeleteProfile does, then confirm the cache no longer holds this profile.
-	backend.evictNamespacedPrefsStoresLocked(pid)
-	for k := range backend.namespacedPrefsStores {
-		if strings.HasPrefix(k, string(pid)+"/") {
-			backend.mu.Unlock()
-			t.Fatalf("cache entry %q for deleted profile %q was not evicted", k, pid)
-		}
+
+	// Switch back to pid0; its saved pref should be read back from disk into the cache.
+	e.onChangeProfile((&ipn.LoginProfile{ID: "pid0"}).View(), ipn.PrefsView{}, false)
+	got, err := e.serviceClientPrefs()
+	if err != nil {
+		t.Fatal(err)
 	}
-	backend.mu.Unlock()
+	if got["ssh:22"].Client != "terminal" {
+		t.Errorf("after switching back, got %v, want Client=terminal", got["ssh:22"])
+	}
 }
