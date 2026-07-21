@@ -45,8 +45,9 @@ type extension struct {
 	stores map[string]ipn.StateStore // keyed "<profileID>/<namespace>"
 	curPID ipn.ProfileID
 
-	// writeMu ensures only one [extension.setServiceClientPref] runs at a time so concurrent
-	// writes don't lose each other's updates.
+	// writeMu ensures only one read-modify-write of a namespace (e.g.
+	// [extension.setServiceClientPref] or [extension.setPinnedPrefs]) runs at a time so
+	// concurrent writes don't lose each other's updates.
 	writeMu sync.Mutex
 }
 

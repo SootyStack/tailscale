@@ -1007,6 +1007,25 @@ func (lc *Client) SetServiceClientPref(ctx context.Context, req apitype.ServiceC
 	return decodeJSON[ipn.ServiceClientPrefs](body)
 }
 
+// GetPinnedPrefs returns the current profile's locally-pinned favorites.
+func (lc *Client) GetPinnedPrefs(ctx context.Context) (ipn.PinnedPrefs, error) {
+	body, err := lc.get200(ctx, "/localapi/v0/prefs/pinned")
+	if err != nil {
+		return ipn.PinnedPrefs{}, err
+	}
+	return decodeJSON[ipn.PinnedPrefs](body)
+}
+
+// SetPinnedPrefs replaces the categories named in req for the current profile and returns the full
+// updated pinned favorites.
+func (lc *Client) SetPinnedPrefs(ctx context.Context, req ipn.PinnedPrefsRequest) (ipn.PinnedPrefs, error) {
+	body, err := lc.send(ctx, "POST", "/localapi/v0/prefs/pinned", http.StatusOK, jsonBody(req))
+	if err != nil {
+		return ipn.PinnedPrefs{}, err
+	}
+	return decodeJSON[ipn.PinnedPrefs](body)
+}
+
 // GetDNSOSConfig returns the system DNS configuration for the current device.
 // That is, it returns the DNS configuration that the system would use if Tailscale weren't being used.
 //

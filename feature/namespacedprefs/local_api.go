@@ -17,6 +17,7 @@ import (
 
 func init() {
 	localapi.Register("prefs/service-clients", serveServiceClientPrefs)
+	localapi.Register("prefs/pinned", servePinnedPrefs)
 }
 
 // serveServiceClientPrefs handles GET and POST /localapi/v0/prefs/service-clients. GET returns all
@@ -65,4 +66,48 @@ func serveServiceClientPrefs(h *localapi.Handler, w http.ResponseWriter, r *http
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
+}
+
+// servePinnedPrefs handles GET and POST /localapi/v0/prefs/pinned. GET returns the current
+// profile's pinned favorites. POST replaces the categories named in an [ipn.PinnedPrefsRequest] and
+// returns the full updated set.
+func servePinnedPrefs(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "pinned access denied", http.StatusForbidden)
+		return
+	}
+	ext, ok := ipnlocal.GetExt[*extension](h.LocalBackend())
+	if !ok {
+		http.Error(w, "misconfigured namespacedprefs extension", http.StatusInternalServerError)
+		return
+	}
+	var out ipn.PinnedPrefs
+	switch r.Method {
+	case httpm.GET:
+		var err error
+		if out, err = ext.pinnedPrefs(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	case httpm.POST:
+		if !h.PermitWrite {
+			http.Error(w, "pinned write access denied", http.StatusForbidden)
+			return
+		}
+		var req ipn.PinnedPrefsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var err error
+		if out, err = ext.setPinnedPrefs(req); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	default:
+		http.Error(w, "use GET or POST", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
