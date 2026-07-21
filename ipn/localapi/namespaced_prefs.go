@@ -10,7 +10,7 @@ import (
 
 // namespacedPrefsHandlers holds a list of the LocalAPI handlers for each /localapi/v0/prefs/{namespace}.
 var namespacedPrefsHandlers = map[string]LocalAPIHandler{
-	"service-prefs": (*Handler).serveServicePrefs,
+	"service-clients": (*Handler).serveServiceClientPrefs,
 }
 
 // serveNamespacedPrefs dispatches /localapi/v0/prefs/{namespace} to the handler registered for that

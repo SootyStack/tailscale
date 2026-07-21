@@ -12,7 +12,7 @@ func TestNamespacedPrefsRouting(t *testing.T) {
 	}{
 		{"/localapi/v0/prefs", "/localapi/v0/prefs"},
 		{"/localapi/v0/prefs/", "/localapi/v0/prefs/"},
-		{"/localapi/v0/prefs/service-prefs", "/localapi/v0/prefs/"},
+		{"/localapi/v0/prefs/service-clients", "/localapi/v0/prefs/"},
 	}
 	for _, tt := range tests {
 		_, route, ok := handlerForPath(tt.path)

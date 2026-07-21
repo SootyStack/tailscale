@@ -105,19 +105,19 @@ type OptionalFeatures struct {
 	Features map[string]bool
 }
 
-// ServicePrefRequest is the body POSTed to the LocalAPI endpoint /prefs/service-prefs.
+// ServiceClientPrefRequest is the body POSTed to the LocalAPI endpoint /prefs/service-clients.
 // Empty values for Client, Username, and DatabaseName mean "don't change this value".
-type ServicePrefRequest struct {
-	// Key is the identifier for the service pref. Required. Format is "<service>:<port>",
-	// e.g. "ssh:22".
+type ServiceClientPrefRequest struct {
+	// Key is the identifier for the service client pref. Required. Format is "<serviceName>:<port>"
+	// where serviceName is a [tailcfg.ServiceName], e.g. "svc:my-db:5432".
 	Key string
 
 	// Client is the name of the client that the user picked in the service launch. Optional.
-	Client string
+	Client string `json:",omitzero"`
 
 	// Username is the username that the user entered in the service launch. Optional.
-	Username string
+	Username string `json:",omitzero"`
 
 	// DatabaseName is the database name that the user entered in the service launch. Optional.
-	DatabaseName string
+	DatabaseName string `json:",omitzero"`
 }

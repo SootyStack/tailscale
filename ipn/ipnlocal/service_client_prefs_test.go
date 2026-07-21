@@ -14,50 +14,50 @@ import (
 	"tailscale.com/ipn"
 )
 
-func TestServicePrefsSetAndGet(t *testing.T) {
+func TestServiceClientPrefsSetAndGet(t *testing.T) {
 	tests := []struct {
 		name     string
-		requests []apitype.ServicePrefRequest
-		want     ipn.ServicePrefs
+		requests []apitype.ServiceClientPrefRequest
+		want     ipn.ServiceClientPrefs
 	}{
 		{
 			name:     "records_a_single_launch",
-			requests: []apitype.ServicePrefRequest{{Key: "ssh:22", Client: "terminal", Username: "rollie"}},
-			want:     ipn.ServicePrefs{"ssh:22": {Client: "terminal", Username: "rollie"}},
+			requests: []apitype.ServiceClientPrefRequest{{Key: "ssh:22", Client: "terminal", Username: "rollie"}},
+			want:     ipn.ServiceClientPrefs{"ssh:22": {Client: "terminal", Username: "rollie"}},
 		},
 		{
 			name: "partial_update_preserves_existing_fields",
-			requests: []apitype.ServicePrefRequest{
+			requests: []apitype.ServiceClientPrefRequest{
 				{Key: "ssh:22", Client: "terminal", Username: "rollie"},
 				{Key: "ssh:22", Client: "iterm2"},
 			},
-			want: ipn.ServicePrefs{"ssh:22": {Client: "iterm2", Username: "rollie"}},
+			want: ipn.ServiceClientPrefs{"ssh:22": {Client: "iterm2", Username: "rollie"}},
 		},
 		{
 			name: "independent_services_kept_separate",
-			requests: []apitype.ServicePrefRequest{
+			requests: []apitype.ServiceClientPrefRequest{
 				{Key: "ssh:22", Client: "terminal"},
 				{Key: "db:5432", Client: "psql", DatabaseName: "prod"},
 			},
-			want: ipn.ServicePrefs{
+			want: ipn.ServiceClientPrefs{
 				"ssh:22":  {Client: "terminal"},
 				"db:5432": {Client: "psql", DatabaseName: "prod"},
 			},
 		},
 	}
 
-	ignoreLastUsed := cmpopts.IgnoreFields(ipn.ServicePref{}, "LastUsed")
+	ignoreLastUsed := cmpopts.IgnoreFields(ipn.ServiceClientPref{}, "LastUsed")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := newTestBackend(t)
 
 			for _, req := range tt.requests {
-				if _, err := backend.SetServicePref(req); err != nil {
+				if _, err := backend.SetServiceClientPref(req); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			got, err := backend.ServicePrefs()
+			got, err := backend.ServiceClientPrefs()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,9 +73,9 @@ func TestServicePrefsSetAndGet(t *testing.T) {
 	}
 }
 
-func TestServicePrefsPersistAcrossStoreReopen(t *testing.T) {
+func TestServiceClientPrefsPersistAcrossStoreReopen(t *testing.T) {
 	backend := newTestBackend(t)
-	if _, err := backend.SetServicePref(apitype.ServicePrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
+	if _, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -84,7 +84,7 @@ func TestServicePrefsPersistAcrossStoreReopen(t *testing.T) {
 	backend.namespacedPrefsStores = nil
 	backend.mu.Unlock()
 
-	got, err := backend.ServicePrefs()
+	got, err := backend.ServiceClientPrefs()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,19 +93,19 @@ func TestServicePrefsPersistAcrossStoreReopen(t *testing.T) {
 	}
 }
 
-func TestServicePrefsEmptyKeyRejected(t *testing.T) {
+func TestServiceClientPrefsEmptyKeyRejected(t *testing.T) {
 	backend := newTestBackend(t)
-	_, err := backend.SetServicePref(apitype.ServicePrefRequest{Client: "terminal"})
-	if !errors.Is(err, ErrInvalidServicePref) {
-		t.Errorf("want ErrInvalidServicePref for empty key, got %v", err)
+	_, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Client: "terminal"})
+	if !errors.Is(err, ErrInvalidServiceClientPref) {
+		t.Errorf("want ErrInvalidServiceClientPref for empty key, got %v", err)
 	}
 }
 
-func TestServicePrefsNoCurrentProfileReturnsEmpty(t *testing.T) {
+func TestServiceClientPrefsNoCurrentProfileReturnsEmpty(t *testing.T) {
 	backend := newTestBackend(t)
 	backend.pm.currentProfile = (&ipn.LoginProfile{}).View() // no ID: logged out
 
-	got, err := backend.ServicePrefs()
+	got, err := backend.ServiceClientPrefs()
 	if err != nil {
 		t.Fatalf("want nil error for no current profile, got %v", err)
 	}
@@ -114,11 +114,11 @@ func TestServicePrefsNoCurrentProfileReturnsEmpty(t *testing.T) {
 	}
 }
 
-func TestServicePrefsEvictedForDeletedProfile(t *testing.T) {
+func TestServiceClientPrefsEvictedForDeletedProfile(t *testing.T) {
 	backend := newTestBackend(t)
 	pid := backend.pm.CurrentProfile().ID()
 
-	if _, err := backend.SetServicePref(apitype.ServicePrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
+	if _, err := backend.SetServiceClientPref(apitype.ServiceClientPrefRequest{Key: "ssh:22", Client: "terminal"}); err != nil {
 		t.Fatal(err)
 	}
 	// The store for this profile should now be cached.

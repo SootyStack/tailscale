@@ -384,10 +384,10 @@ type LocalBackend struct {
 	// /prefs/{namespace} LocalAPI, keyed by "<profileID>/<namespace>". Guarded by mu.
 	namespacedPrefsStores map[string]ipn.StateStore
 
-	// servicePrefsWriteMu ensures only one [LocalBackend.SetServicePref] runs at a time so
+	// serviceClientPrefsWriteMu ensures only one [LocalBackend.SetServiceClientPref] runs at a time so
 	// concurrent writes don't lose each other's updates. It's separate from mu because the
 	// update reads and writes a file, and holding mu across that would block the backend.
-	servicePrefsWriteMu sync.Mutex
+	serviceClientPrefsWriteMu sync.Mutex
 
 	webClient          webClient
 	webClientListeners map[netip.AddrPort]*localListener // listeners for local web client traffic
