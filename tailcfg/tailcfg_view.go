@@ -13,6 +13,7 @@ import (
 
 	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/go-json-experiment/json/jsontext"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/key"
 	"tailscale.com/types/opt"
@@ -299,7 +300,7 @@ func (v NodeView) Capabilities() views.Slice[NodeCapability] { return views.Slic
 //  3. MapResponse.Peers[].CapMap describes attributes regarding a peer node,
 //     such as which features the peer supports or if that peer is preferred
 //     for a particular task vs other peers that could also be chosen.
-func (v NodeView) CapMap() views.MapSlice[NodeCapability, RawMessage] {
+func (v NodeView) CapMap() views.MapSlice[nodecap.NodeCapability, RawMessage] {
 	return views.MapSliceOf(v.ж.CapMap)
 }
 
