@@ -22,6 +22,7 @@ import (
 // c2n proxy handler is gated on Prefs.RemoteConfig and, when enabled,
 // exposes the LocalAPI to the control plane with full permission.
 func TestRemoteConfigIntegration(t *testing.T) {
+	tstest.SkipOnWindows(t, "would race tstest/integration for the one Windows service")
 	tstest.Parallel(t)
 	env := integration.NewTestEnv(t)
 

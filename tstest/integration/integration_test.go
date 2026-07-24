@@ -58,12 +58,19 @@ func TestMain(m *testing.M) {
 	// Have to disable UPnP which hits the network, otherwise it fails due to HTTP proxy.
 	os.Setenv("TS_DISABLE_UPNP", "true")
 	flag.Parse()
-	if *runWindowsServiceTests && runtime.GOOS == "windows" {
-		// On Windows the service is a singleton, so its tests run serially.
+	if runtime.GOOS == "windows" {
+		// Windows service is a per-host singleton, so tests run serially.
 		// envknob.Setenv refreshes the TS_SERIAL_TESTS that tstest.Parallel reads.
 		envknob.Setenv("TS_SERIAL_TESTS", "true")
 	}
 	v := m.Run()
+	// Explicit rather than deferred: the os.Exit calls below skip defers.
+	if err := uninstallServiceForTestMain(); err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: %v\n", err)
+		if v == 0 {
+			v = 1
+		}
+	}
 	if v != 0 {
 		os.Exit(v)
 	}
@@ -291,7 +298,12 @@ func TestStateSavedOnStart(t *testing.T) {
 	n1.MustDown()
 
 	// And change the hostname to something:
-	if err := n1.Tailscale("up", "--login-server="+n1.env.ControlURL(), "--hostname=foo").Run(); err != nil {
+	upArgs := []string{"up", "--login-server=" + n1.env.ControlURL(), "--hostname=foo"}
+	if runtime.GOOS == "windows" {
+		// match MustUp since a differing up would trip the revert check
+		upArgs = append(upArgs, "--unattended")
+	}
+	if err := n1.Tailscale(upArgs...).Run(); err != nil {
 		t.Fatalf("up: %v", err)
 	}
 
@@ -497,6 +509,10 @@ func TestOneNodeUpAuth(t *testing.T) {
 			for i, step := range tt.steps {
 				t.Logf("Running step %d", i)
 				cmdArgs := append(step.args, "--login-server="+env.ControlURL())
+				if runtime.GOOS == "windows" {
+					// match MustUp since a differing up would trip the revert check
+					cmdArgs = append(cmdArgs, "--unattended")
+				}
 
 				t.Logf("Running command: %s", strings.Join(cmdArgs, " "))
 
@@ -702,6 +718,10 @@ func TestOneNodeUpInterruptedAuth(t *testing.T) {
 	defer d.MustCleanShutdown(t)
 
 	cmdArgs := []string{"up", "--login-server=" + env.ControlURL()}
+	if runtime.GOOS == "windows" {
+		// keep the profile across the interrupted runs
+		cmdArgs = append(cmdArgs, "--unattended")
+	}
 
 	// The first time we run the command, we wait for an auth URL to be
 	// printed, and then we cancel the command -- equivalent to ^C.
@@ -791,6 +811,10 @@ func TestOneNodeUpInterruptedDeviceApproval(t *testing.T) {
 	// At this point, we've logged in to control, but our node isn't
 	// approved to connect to the tailnet.
 	cmd1Args := []string{"up", "--login-server=" + env.ControlURL()}
+	if runtime.GOOS == "windows" {
+		// keep the profile across the interrupted runs
+		cmd1Args = append(cmd1Args, "--unattended")
+	}
 	t.Logf("Running command: %s", strings.Join(cmd1Args, " "))
 	cmd1 := n.Tailscale(cmd1Args...)
 
@@ -845,7 +869,8 @@ func TestOneNodeUpInterruptedDeviceApproval(t *testing.T) {
 }
 
 func TestConfigFileAuthKey(t *testing.T) {
-	t.Parallel()
+	tstest.SkipOnWindows(t, "the service runs without the --config flag this test needs")
+	tstest.Parallel(t)
 	const authKey = "opensesame"
 	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
 		control.RequireAuthKey = authKey
@@ -908,10 +933,12 @@ func TestTwoNodes(t *testing.T) {
 		os.WriteFile("n2.log", cleanLog(n2), 0666)
 	})
 
-	n1Socks := n1.AwaitSocksAddr(n1SocksAddrCh)
-	n2Socks := n1.AwaitSocksAddr(n2SocksAddrCh)
-	t.Logf("node1 SOCKS5 addr: %v", n1Socks)
-	t.Logf("node2 SOCKS5 addr: %v", n2Socks)
+	if runtime.GOOS != "windows" {
+		n1Socks := n1.AwaitSocksAddr(n1SocksAddrCh)
+		n2Socks := n1.AwaitSocksAddr(n2SocksAddrCh)
+		t.Logf("node1 SOCKS5 addr: %v", n1Socks)
+		t.Logf("node2 SOCKS5 addr: %v", n2Socks)
+	}
 
 	n1.AwaitListening()
 	t.Logf("n1 is listening")
@@ -1316,7 +1343,7 @@ func TestNoControlConnWhenDown(t *testing.T) {
 // without the GUI to kick off a Start.
 func TestOneNodeUpWindowsStyle(t *testing.T) {
 	tstest.Parallel(t)
-	env := NewTestEnv(t, canRunAsServiceOnWindows())
+	env := NewTestEnv(t)
 	n1 := NewTestNode(t, env)
 	n1.upFlagGOOS = "windows"
 
@@ -1338,7 +1365,7 @@ func TestClientSideJailing(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
 	registerNode := func() (*TestNode, key.NodePublic) {
-		n := NewTestNode(t, env)
+		n := NewTestNode(t, env, AsPeer())
 		n.StartDaemon()
 		n.AwaitListening()
 		n.MustUp()
@@ -2117,6 +2144,7 @@ func TestNetstackUDPLoopback(t *testing.T) {
 }
 
 func TestEncryptStateMigration(t *testing.T) {
+	tstest.SkipOnWindows(t, "the service runs without the --encrypt-state flag this test needs")
 	if !hostinfo.New().TPM.Present() {
 		t.Skip("TPM not available")
 	}
@@ -2459,7 +2487,7 @@ func TestTailnetLock(t *testing.T) {
 	// If you run `tailscale lock log` on a node where Tailnet Lock isn't
 	// enabled, you get an error explaining that.
 	t.Run("log-when-not-enabled", func(t *testing.T) {
-		t.Parallel()
+		tstest.Parallel(t)
 
 		env := NewTestEnv(t)
 		n1 := NewTestNode(t, env)
@@ -2496,7 +2524,7 @@ func TestTailnetLock(t *testing.T) {
 	// the signed nodes can talk to each other but the unsigned node cannot
 	// talk to anybody.
 	t.Run("node-connectivity", func(t *testing.T) {
-		t.Parallel()
+		tstest.Parallel(t)
 
 		env := NewTestEnv(t)
 		env.Control.DefaultNodeCapabilities = &tailcfg.NodeCapMap{
@@ -2571,7 +2599,7 @@ func TestTailnetLock(t *testing.T) {
 	t.Run("no-keys-is-error", func(t *testing.T) {
 		for _, verb := range []string{"add", "remove", "revoke-keys"} {
 			t.Run(verb, func(t *testing.T) {
-				t.Parallel()
+				tstest.Parallel(t)
 
 				env := NewTestEnv(t)
 				n1 := NewTestNode(t, env)
@@ -2599,7 +2627,7 @@ func TestTailnetLock(t *testing.T) {
 func TestNodeWithBadStateFile(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n1 := NewTestNode(t, env)
+	n1 := NewTestNode(t, env, AsPeer())
 	if err := os.WriteFile(n1.stateFile, []byte("bad json"), 0644); err != nil {
 		t.Fatal(err)
 	}

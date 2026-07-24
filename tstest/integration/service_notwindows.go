@@ -5,10 +5,9 @@
 
 package integration
 
-// Non-Windows stubs for the Windows service backend; never called, since
-// windowsService is only set on Windows.
+// Non-Windows stubs for the Windows service backend.
 
-func (n *TestNode) startWindowsServiceDaemon() *Daemon {
+func (n *TestNode) startWindowsServiceDaemon(_ bool) *Daemon {
 	n.env.t.Fatal("Windows service daemon is only supported on Windows")
 	return nil
 }
@@ -16,3 +15,5 @@ func (n *TestNode) startWindowsServiceDaemon() *Daemon {
 func (n *TestNode) stopService() {
 	n.env.t.Fatal("Windows service daemon is only supported on Windows")
 }
+
+func uninstallServiceForTestMain() error { return nil }

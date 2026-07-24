@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +51,6 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/types/nettype"
-	"tailscale.com/util/cibuild"
 	"tailscale.com/util/rands"
 	"tailscale.com/util/zstdframe"
 	"tailscale.com/version"
@@ -59,10 +59,6 @@ import (
 var (
 	verboseTailscaled = flag.Bool("verbose-tailscaled", false, "verbose tailscaled logging")
 	verboseTailscale  = flag.Bool("verbose-tailscale", false, "verbose tailscale CLI logging")
-
-	// runWindowsServiceTests enables the Windows service-mode integration tests.
-	// On by default in CI; tests opt in via NewTestEnv(t, canRunAsServiceOnWindows()).
-	runWindowsServiceTests = flag.Bool("run-windows-service-tests", cibuild.On(), "run Windows service-mode integration tests")
 )
 
 // MainError is an error that's set if an error conditions happens outside of a
@@ -502,7 +498,6 @@ func (lc *LogCatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type TestEnv struct {
 	t                      testing.TB
 	tunMode                bool
-	windowsService         bool // run tailscaled as a Windows service
 	cli                    string
 	daemon                 string
 	loopbackPort           *int
@@ -541,41 +536,9 @@ func (f ConfigureControl) ModifyTestEnv(te *TestEnv) {
 	f(te.Control)
 }
 
-// canRunAsServiceOnWindowsOpt is the TestEnvOpt returned by canRunAsServiceOnWindows.
-type canRunAsServiceOnWindowsOpt struct{}
-
-func (canRunAsServiceOnWindowsOpt) ModifyTestEnv(te *TestEnv) {
-	// Only run as a service on Windows; on other platforms the test runs
-	// the normal userspace daemon with a faked Windows GOOS, as it always has.
-	if runtime.GOOS == "windows" {
-		te.windowsService = true
-	}
-}
-
-// canRunAsServiceOnWindows enables the test to run on Windows.
-// TODO(#20464): remove this and explicitly skip tests that need more work
-// before they can run on Windows, instead of requiring tests to opt in with this option.
-func canRunAsServiceOnWindows() TestEnvOpt { return canRunAsServiceOnWindowsOpt{} }
-
 // NewTestEnv starts a bunch of services and returns a new test environment.
 // NewTestEnv arranges for the environment's resources to be cleaned up on exit.
 func NewTestEnv(t testing.TB, opts ...TestEnvOpt) *TestEnv {
-	// Integration tests skip on Windows unless a test opts in via canRunAsServiceOnWindows.
-	// Pre-scan the opts before starting any servers so a skip leaks nothing.
-	canRunAsService := false
-	for _, o := range opts {
-		if _, ok := o.(canRunAsServiceOnWindowsOpt); ok {
-			canRunAsService = true
-		}
-	}
-	if runtime.GOOS == "windows" {
-		if !canRunAsService {
-			t.Skip("integration tests skip on Windows unless the test calls canRunAsServiceOnWindows")
-		}
-		if !*runWindowsServiceTests {
-			t.Skip("Windows service tests disabled (--run-windows-service-tests=false)")
-		}
-	}
 	derpMap := RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
 	logc := new(LogCatcher)
 	control := &testcontrol.Server{
@@ -606,6 +569,14 @@ func NewTestEnv(t testing.TB, opts ...TestEnvOpt) *TestEnv {
 			e.t.Errorf("traffic trap: %v", err)
 			e.t.Logf("logs: %s", e.LogCatcher.logsString())
 		}
+		if runtime.GOOS == "windows" && t.Failed() {
+			// The logtail catcher is the only daemon-side diagnostic since service nodes have no stderr (#20443).
+			logs := e.LogCatcher.logsString()
+			if limit := 1 << 18; len(logs) > limit {
+				logs = logs[len(logs)-limit:]
+			}
+			e.t.Logf("logcatcher logs:\n%s", logs)
+		}
 		e.LogCatcherServer.Close()
 		e.TrafficTrapServer.Close()
 		e.ControlServer.Close()
@@ -628,15 +599,80 @@ type TestNode struct {
 	upFlagGOOS   string // if non-empty, sets TS_DEBUG_UP_FLAG_GOOS for cmd/tailscale CLI
 	encryptState bool
 	allowUpdates bool
+	serviceMode  bool // on Windows, run tailscaled as the LocalSystem service
+	forcePeer    bool // never take the service role, even on Windows
 
 	mu        sync.Mutex
 	onLogLine []func([]byte)
 	lc        *local.Client
 }
 
+// TestNodeOpt is an option for NewTestNode.
+type TestNodeOpt interface {
+	modifyTestNode(*TestNode)
+}
+
+// asPeerOpt is the TestNodeOpt returned by AsPeer.
+type asPeerOpt struct{}
+
+func (asPeerOpt) modifyTestNode(n *TestNode) { n.forcePeer = true }
+
+// AsPeer runs the node as a userspace-networking peer since some tests need netstack semantics.
+func AsPeer() TestNodeOpt { return asPeerOpt{} }
+
+// serviceSlot tracks the current Windows service node because only one can exist per host.
+var serviceSlot struct {
+	sync.Mutex
+	holder     *TestNode // nil when free
+	lastHolder *TestNode
+}
+
+// resolveWindowsRole makes the node a service if the slot is free, else a peer, and reports whether to wipe state.
+func (n *TestNode) resolveWindowsRole() (wipeState bool) {
+	t := n.env.t
+	t.Helper()
+	serviceSlot.Lock()
+	defer serviceSlot.Unlock()
+	switch held := serviceSlot.holder; {
+	case held == n:
+		return false
+	case held != nil:
+		if held.env.t != n.env.t {
+			t.Fatal("service slot held by another test; Windows integration tests must run serially")
+		}
+		n.serviceMode = false
+	case !n.forcePeer:
+		n.serviceMode = true
+		wipeState = serviceSlot.lastHolder != n
+		serviceSlot.holder = n
+		serviceSlot.lastHolder = n
+		t.Cleanup(n.releaseServiceSlot)
+	}
+	if n.serviceMode {
+		n.sockFile = paths.DefaultTailscaledSocket()
+		n.stateFile = paths.DefaultTailscaledStateFile()
+	} else {
+		n.forcePeer = true
+		if !strings.HasPrefix(n.sockFile, `\\.\pipe\tailscale-test-`) {
+			// safesocket on Windows needs a named pipe, not a file path.
+			n.sockFile = `\\.\pipe\tailscale-test-` + rands.HexString(8)
+		}
+	}
+	return wipeState
+}
+
+// releaseServiceSlot frees the service slot if n holds it.
+func (n *TestNode) releaseServiceSlot() {
+	serviceSlot.Lock()
+	defer serviceSlot.Unlock()
+	if serviceSlot.holder == n {
+		serviceSlot.holder = nil
+	}
+}
+
 // NewTestNode allocates a temp directory for a new test node.
 // The node is not started automatically.
-func NewTestNode(t *testing.T, env *TestEnv) *TestNode {
+func NewTestNode(t *testing.T, env *TestEnv, opts ...TestNodeOpt) *TestNode {
 	dir := t.TempDir()
 	sockFile := filepath.Join(dir, "tailscale.sock")
 	if len(sockFile) >= 104 {
@@ -645,17 +681,14 @@ func NewTestNode(t *testing.T, env *TestEnv) *TestNode {
 		t.Cleanup(func() { os.Remove(sockFile) })
 	}
 	stateFile := filepath.Join(dir, "tailscaled.state") // matches what cmd/tailscaled uses
-	if env.windowsService {
-		// A LocalSystem service ignores --socket/--statedir and uses the
-		// default pipe and state path; point the harness at those.
-		sockFile = paths.DefaultTailscaledSocket()
-		stateFile = paths.DefaultTailscaledStateFile()
-	}
 	n := &TestNode{
 		env:       env,
 		dir:       dir,
 		sockFile:  sockFile,
 		stateFile: stateFile,
+	}
+	for _, o := range opts {
+		o.modifyTestNode(n)
 	}
 
 	// Look for a data race or panic.
@@ -827,6 +860,35 @@ type Daemon struct {
 func (d *Daemon) MustCleanShutdown(t testing.TB) {
 	if d.svc != nil {
 		d.svc.stopService()
+		// Free the slot so a later node in the same test binary can be the service.
+		d.svc.releaseServiceSlot()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		if err := gracefulStop(d.Process); err != nil {
+			t.Logf("graceful stop: %v; killing", err)
+			d.Process.Kill()
+			d.Process.Wait()
+			return
+		}
+		done := make(chan *os.ProcessState, 1)
+		go func() {
+			ps, _ := d.Process.Wait()
+			done <- ps
+		}()
+		select {
+		case ps := <-done:
+			if ps == nil {
+				t.Fatalf("tailscaled Wait failed")
+			}
+			if ps.ExitCode() != 0 {
+				t.Errorf("tailscaled ExitCode = %d; want 0", ps.ExitCode())
+			}
+		case <-time.After(30 * time.Second):
+			t.Errorf("tailscaled did not exit within 30s of shutdown signal; killing")
+			d.Process.Kill()
+			<-done
+		}
 		return
 	}
 	d.Process.Signal(os.Interrupt)
@@ -907,10 +969,17 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 		t.Fatalf("awaitTailscaledRunnable: %v", err)
 	}
 
-	if n.env.windowsService {
+	wipeState := false
+	if runtime.GOOS == "windows" {
+		wipeState = n.resolveWindowsRole()
+	}
+	if n.serviceMode {
+		if n.configFile != "" || n.encryptState || n.env.tunMode {
+			t.Fatal("configFile/encryptState/tunMode are unsupported for service nodes")
+		}
 		// TODO(#20443): plumb service logs here so races/panics/DEBUG-ADDR are seen in service mode.
 		n.tailscaledParser = &nodeOutputParser{n: n}
-		return n.startWindowsServiceDaemon()
+		return n.startWindowsServiceDaemon(wipeState)
 	}
 
 	cmd := exec.Command(n.env.daemon)
@@ -920,6 +989,10 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 		"--socks5-server=localhost:0",
 		"--debug=localhost:0",
 	)
+	if runtime.GOOS == "windows" {
+		// Avoid the fixed default WireGuard port colliding with the service node.
+		cmd.Args = append(cmd.Args, "--port=0")
+	}
 	if *verboseTailscaled {
 		cmd.Args = append(cmd.Args, "-verbose=2")
 	}
@@ -949,6 +1022,9 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 		t.Cleanup(func() { pw.Close() })
 		cmd.ExtraFiles = append(cmd.ExtraFiles, pr)
 		cmd.Env = append(cmd.Env, "TS_PARENT_DEATH_FD=3")
+	} else {
+		cmd.Env = append(cmd.Env, "TS_DEBUG_ENV_FILE="+n.writePeerEnvFile())
+		setNewProcessGroup(cmd)
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting tailscaled: %v", err)
@@ -959,6 +1035,17 @@ func (n *TestNode) StartDaemonAsIPNGOOS(ipnGOOS string) *Daemon {
 	}
 }
 
+// writePeerEnvFile writes an empty tailscaled-env.txt in the node's dir and returns its path.
+func (n *TestNode) writePeerEnvFile() string {
+	t := n.env.t
+	t.Helper()
+	path := filepath.Join(n.dir, "tailscaled-env.txt")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("writing %s: %v", path, err)
+	}
+	return path
+}
+
 func (n *TestNode) MustUp(extraArgs ...string) {
 	t := n.env.t
 	t.Helper()
@@ -966,6 +1053,13 @@ func (n *TestNode) MustUp(extraArgs ...string) {
 		"up",
 		"--login-server=" + n.env.ControlURL(),
 		"--reset",
+	}
+	if runtime.GOOS == "windows" {
+		// Windows drops the profile when the last client disconnects, so --unattended keeps it across polls.
+		if !slices.Contains(extraArgs, "--unattended") {
+			args = append(args, "--unattended")
+		}
+		args = append(args, "--timeout=90s")
 	}
 	args = append(args, extraArgs...)
 	cmd := n.Tailscale(args...)

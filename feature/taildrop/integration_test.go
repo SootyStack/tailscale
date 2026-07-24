@@ -40,6 +40,7 @@ func TestTaildropIntegration_Fresh(t *testing.T) {
 //
 // This exercises an ipnext hook ordering issue we hit earlier.
 func testTaildropIntegration(t *testing.T, freshProfiles bool) {
+	tstest.SkipOnWindows(t, "would race tstest/integration for the one Windows service")
 	tstest.Parallel(t)
 	controlOpt := integration.ConfigureControl(func(s *testcontrol.Server) {
 		s.AllNodesSameUser = true // required for Taildrop

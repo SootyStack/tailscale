@@ -11,6 +11,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -24,42 +26,120 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 	"tailscale.com/tsconst/wintun"
+	"tailscale.com/util/cibuild"
 )
 
-// serviceName is the Windows service tailscaled installs itself as.
+// runWindowsServiceTests allows installing the Tailscale service.
+var runWindowsServiceTests = flag.Bool("run-windows-service-tests", cibuild.On(), "permit installing the Windows service for integration tests")
+
 const serviceName = "Tailscale"
 
-// startWindowsServiceDaemon installs and starts tailscaled as a Windows service.
-func (n *TestNode) startWindowsServiceDaemon() *Daemon {
+var serviceInstalled bool
+
+var firstServiceStart = true
+
+func stagingDir() string {
+	return filepath.Join(os.TempDir(), "tailscale-test-service")
+}
+
+func sentinelPath() string {
+	return filepath.Join(stagingDir(), "installed-by-tests")
+}
+
+// startWindowsServiceDaemon starts tailscaled as a Windows service.
+func (n *TestNode) startWindowsServiceDaemon(wipeState bool) *Daemon {
 	t := n.env.t
 	t.Helper()
 
-	// A pre-existing Tailscale service means this isn't a disposable/CI machine;
-	// fail rather than uninstall it. Stale state is wiped below, not fatal.
-	if serviceExists(t) {
-		t.Fatal("existing Tailscale service found; run only on a disposable/CI machine")
+	if !*runWindowsServiceTests {
+		t.Skip("Windows service tests disabled (--run-windows-service-tests=false)")
 	}
+	ensureServiceInstalled(t, n.env.daemon)
 
-	n.cleanupServiceState()
-	stageWintun(t, filepath.Dir(n.env.daemon))
+	n.stopService()
+	if wipeState {
+		n.cleanupServiceState()
+	}
 	n.writeServiceEnvFile()
 
-	if out, err := exec.CommandContext(t.Context(), n.env.daemon, "install-system-daemon").CombinedOutput(); err != nil {
-		t.Fatalf("install-system-daemon: %v\n%s", err, out)
-	}
-	// Teardown (LIFO): stop, uninstall, then wipe state for the next test.
-	t.Cleanup(func() {
-		n.stopService()
-		n.uninstallService()
-		n.cleanupServiceState()
-	})
+	t.Cleanup(n.releaseServiceSlot)
+	t.Cleanup(n.stopService)
 
 	n.startService()
-	n.waitServiceReady(90 * time.Second)
+	if firstServiceStart {
+		n.waitServiceReady(90 * time.Second)
+		firstServiceStart = false
+	} else {
+		n.waitServiceReady(30 * time.Second)
+	}
 	return &Daemon{svc: n}
 }
 
-// startService starts the service and waits for the SCM to report it Running.
+// ensureServiceInstalled installs the service from the staging dir on first use.
+func ensureServiceInstalled(t testing.TB, daemon string) {
+	t.Helper()
+	if serviceInstalled {
+		return
+	}
+	if serviceExists(t) {
+		if _, err := os.Stat(sentinelPath()); err != nil {
+			t.Fatal("existing Tailscale service found (not installed by these tests); run only on a disposable/CI machine")
+		}
+		t.Logf("adopting Tailscale service left by an earlier test process in this job")
+		serviceInstalled = true
+		firstServiceStart = false
+		return
+	}
+	staged := stageServiceBinaries(t, daemon)
+	if err := os.WriteFile(sentinelPath(), nil, 0o644); err != nil {
+		t.Fatalf("writing sentinel: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, staged, "install-system-daemon").CombinedOutput(); err != nil {
+		t.Fatalf("install-system-daemon: %v\n%s", err, out)
+	}
+	serviceInstalled = true
+}
+
+// stageServiceBinaries copies tailscaled and wintun.dll into the staging dir and returns the staged path.
+func stageServiceBinaries(t testing.TB, daemon string) string {
+	t.Helper()
+	dir := stagingDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("creating %s: %v", dir, err)
+	}
+	src, err := os.ReadFile(daemon)
+	if err != nil {
+		t.Fatalf("reading %s: %v", daemon, err)
+	}
+	staged := filepath.Join(dir, "tailscaled.exe")
+	if cur, err := os.ReadFile(staged); err != nil || !bytes.Equal(cur, src) {
+		if err := os.WriteFile(staged, src, 0o755); err != nil {
+			t.Fatalf("staging tailscaled: %v", err)
+		}
+	}
+	stageWintun(t, dir)
+	return staged
+}
+
+// uninstallServiceForTestMain removes the service after all tests, returning errors since TestMain has no testing.TB.
+func uninstallServiceForTestMain() error {
+	if !serviceInstalled {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	staged := filepath.Join(stagingDir(), "tailscaled.exe")
+	if out, err := exec.CommandContext(ctx, staged, "uninstall-system-daemon").CombinedOutput(); err != nil {
+		return fmt.Errorf("uninstall-system-daemon: %v: %s", err, out)
+	}
+	os.RemoveAll(serviceStateDir())
+	os.Remove(sentinelPath())
+	return nil
+}
+
+// startService starts the service and waits for the SCM to report it's running.
 func (n *TestNode) startService() {
 	t := n.env.t
 	t.Helper()
@@ -76,12 +156,15 @@ func (n *TestNode) startService() {
 	n.waitServiceState(s, svc.Running, 60*time.Second)
 }
 
-// stopService requests a stop and waits until the service is Stopped, failing
-// the test if it doesn't stop in time.
+// stopService stops the service, reporting errors rather than failing since it also runs from t.Cleanup.
 func (n *TestNode) stopService() {
 	t := n.env.t
 	t.Helper()
-	m := connectSCM(t)
+	m, err := mgr.Connect()
+	if err != nil {
+		t.Errorf("connect to service manager: %v", err)
+		return
+	}
 	defer m.Disconnect()
 	s, err := m.OpenService(serviceName)
 	if err != nil {
@@ -90,36 +173,32 @@ func (n *TestNode) stopService() {
 	defer s.Close()
 	st, err := s.Query()
 	if err != nil {
-		t.Fatalf("query service %q: %v", serviceName, err)
+		t.Errorf("query service %q: %v", serviceName, err)
+		return
 	}
 	if st.State == svc.Stopped {
 		return
 	}
 	if _, err := s.Control(svc.Stop); err != nil {
-		t.Fatalf("stop service %q: %v", serviceName, err)
-	}
-	n.waitServiceState(s, svc.Stopped, 60*time.Second)
-}
-
-// uninstallService removes the service via tailscaled's uninstall-system-daemon
-// and waits until it's gone; a missing service is fine.
-func (n *TestNode) uninstallService() {
-	t := n.env.t
-	t.Helper()
-	if !serviceExists(t) {
+		t.Errorf("stop service %q: %v", serviceName, err)
 		return
 	}
-	// Not t.Context(): this also runs from t.Cleanup, where it's canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, n.env.daemon, "uninstall-system-daemon").CombinedOutput(); err != nil {
-		t.Fatalf("uninstall-system-daemon: %v\n%s", err, out)
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err != nil {
+			t.Errorf("query service %q: %v", serviceName, err)
+			return
+		}
+		if st.State == svc.Stopped {
+			return
+		}
+		time.Sleep(time.Second)
 	}
-	n.waitServiceGone(30 * time.Second)
+	t.Errorf("service %q did not stop within 60s", serviceName)
 }
 
-// writeServiceEnvFile writes the harness env to the file tailscaled reads at
-// startup, since a service doesn't inherit the test process's environment.
+// writeServiceEnvFile writes the harness env where tailscaled reads it, since a service doesn't inherit ours.
 func (n *TestNode) writeServiceEnvFile() {
 	t := n.env.t
 	t.Helper()
@@ -134,24 +213,26 @@ func (n *TestNode) writeServiceEnvFile() {
 	}
 }
 
-// cleanupServiceState removes the service's global state dir so the next test
-// doesn't inherit a prior node's identity; call only after the service stops.
+// cleanupServiceState removes the service's global state dir so the next node starts with a fresh identity.
 func (n *TestNode) cleanupServiceState() {
 	t := n.env.t
 	t.Helper()
 	dir := serviceStateDir()
-	if err := os.RemoveAll(dir); err != nil {
-		t.Logf("removing %s: %v", dir, err)
+	var err error
+	for range 10 {
+		if err = os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
+	t.Fatalf("removing %s: %v", dir, err)
 }
 
-// serviceStateDir is the global state dir a Tailscale service uses.
 func serviceStateDir() string {
 	return filepath.Join(os.Getenv("ProgramData"), "Tailscale")
 }
 
-// waitServiceReady polls the LocalAPI until BackendState leaves NoState,
-// guarding the post-start race (tailscale/tailscale#8695).
+// waitServiceReady polls the LocalAPI until the backend leaves NoState after a service start.
 func (n *TestNode) waitServiceReady(timeout time.Duration) {
 	t := n.env.t
 	t.Helper()
@@ -186,20 +267,6 @@ func (n *TestNode) waitServiceState(s *mgr.Service, want svc.State, timeout time
 	t.Fatalf("service %q did not reach state %d within %v", serviceName, want, timeout)
 }
 
-// waitServiceGone polls until the service no longer exists.
-func (n *TestNode) waitServiceGone(timeout time.Duration) {
-	t := n.env.t
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if !serviceExists(t) {
-			return
-		}
-		time.Sleep(time.Second)
-	}
-	t.Fatalf("service %q still present after %v", serviceName, timeout)
-}
-
 // serviceExists reports whether the Tailscale service is currently installed.
 func serviceExists(t testing.TB) bool {
 	t.Helper()
@@ -223,29 +290,10 @@ func connectSCM(t testing.TB) *mgr.Mgr {
 	return m
 }
 
-// stageWintun downloads and verifies wintun.dll into dir; tailscaled loads it
-// from its executable's dir (cmd/tailscaled.fullyQualifiedWintunPath).
+// stageWintun places a verified wintun.dll into dir.
 func stageWintun(t testing.TB, dir string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), "GET", wintun.URL, nil)
-	if err != nil {
-		t.Fatalf("wintun request: %v", err)
-	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("downloading wintun: %v", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("downloading %s: HTTP %s", wintun.URL, res.Status)
-	}
-	zipBytes, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("reading wintun zip: %v", err)
-	}
-	if sum := sha256.Sum256(zipBytes); hex.EncodeToString(sum[:]) != wintun.SHA256 {
-		t.Fatalf("wintun zip sha256 = %s, want %s", hex.EncodeToString(sum[:]), wintun.SHA256)
-	}
+	zipBytes := wintunZip(t)
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		t.Fatalf("opening wintun zip: %v", err)
@@ -267,4 +315,38 @@ func stageWintun(t testing.TB, dir string) {
 	if err := out.Close(); err != nil {
 		t.Fatalf("closing wintun.dll: %v", err)
 	}
+}
+
+// wintunZip returns the pinned wintun zip, caching it on disk so retry processes skip the download.
+func wintunZip(t testing.TB) []byte {
+	t.Helper()
+	cache := filepath.Join(os.TempDir(), "wintun-"+wintun.SHA256+".zip")
+	if b, err := os.ReadFile(cache); err == nil {
+		if sum := sha256.Sum256(b); hex.EncodeToString(sum[:]) == wintun.SHA256 {
+			return b
+		}
+	}
+	req, err := http.NewRequestWithContext(t.Context(), "GET", wintun.URL, nil)
+	if err != nil {
+		t.Fatalf("wintun request: %v", err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("downloading wintun: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("downloading %s: HTTP %s", wintun.URL, res.Status)
+	}
+	zipBytes, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("reading wintun zip: %v", err)
+	}
+	if sum := sha256.Sum256(zipBytes); hex.EncodeToString(sum[:]) != wintun.SHA256 {
+		t.Fatalf("wintun zip sha256 = %s, want %s", hex.EncodeToString(sum[:]), wintun.SHA256)
+	}
+	if err := os.WriteFile(cache, zipBytes, 0o644); err != nil {
+		t.Logf("caching wintun zip: %v", err)
+	}
+	return zipBytes
 }

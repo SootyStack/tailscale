@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"time"
 
 	"tailscale.com/envknob"
@@ -99,5 +100,13 @@ func SkipOnKernelVersions(t testenv.TB, issue string, versions ...string) {
 		if v == current {
 			t.Skipf("skipping on kernel version %q - see issue %s", current, issue)
 		}
+	}
+}
+
+// SkipOnWindows skips the test on Windows, with a valid reason.
+func SkipOnWindows(t testenv.TB, reason string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skipf("skipping on Windows: %s", reason)
 	}
 }
