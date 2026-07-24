@@ -777,48 +777,32 @@ type sshSession struct {
 	exitHandled chan struct{}
 }
 
-// forwardedEnvAndKeys returns the environment entries the parent should append
-// to the incubator child's cmd.Env for the given client-forwarded "KEY=VALUE"
-// pairs: the pairs themselves, plus an allowedEnvKeysEnv entry naming their
-// keys. Both the values and the key names travel via the environment (never the
-// argv) so they stay out of /proc/<pid>/cmdline and process logs. Returns nil
-// when there are no forwarded variables, so no bookkeeping entry is added.
-func forwardedEnvAndKeys(forwardedEnv []string) []string {
-	if len(forwardedEnv) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(forwardedEnv))
-	for _, kv := range forwardedEnv {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			keys = append(keys, k)
-		}
-	}
-	out := make([]string, 0, len(forwardedEnv)+1)
-	out = append(out, forwardedEnv...)
-	out = append(out, allowedEnvKeysEnv+"="+strings.Join(keys, ","))
-	return out
-}
+// forwardedEnvChildFD is the fd the incubator child reads the forwarded environment from, sent via
+// --env-fd. It must match the payload file's index in launchProcess's ExtraFiles (fd = 3 + index).
+const forwardedEnvChildFD = 3
 
-// appendForwardedEnv appends client-forwarded pairs to env without replacing
-// existing keys: env belongs to the still-privileged incubator child, so a
-// forwarded PATH, HOME or SSH_AUTH_SOCK must not override the server's values.
-func appendForwardedEnv(env, forwardedEnv []string) []string {
-	seen := make(map[string]bool, len(env))
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			seen[k] = true
-		}
+// forwardedEnvFile returns an anonymous file containing the JSON-encoded forwarded pairs,
+// positioned at the start, or nil if there are none. The file is passed to the incubator child
+// via exec.Cmd.ExtraFiles to communicate secrets and config. It is backed by memory where the
+// OS allows (memfd_create on Linux), else an unlinked temp file. Caller must close the fd after
+// the child starts.
+func forwardedEnvFile(forwardedEnv []string) (*os.File, error) {
+	if len(forwardedEnv) == 0 {
+		return nil, nil
 	}
-	var accepted []string
-	for _, kv := range forwardedEnv {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || seen[k] {
-			continue
-		}
-		seen[k] = true
-		accepted = append(accepted, kv)
+	f, err := anonEnvFile()
+	if err != nil {
+		return nil, err
 	}
-	return append(env, forwardedEnvAndKeys(accepted)...)
+	if err := json.NewEncoder(f).Encode(forwardedEnv); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (ss *sshSession) vlogf(format string, args ...any) {

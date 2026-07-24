@@ -7,7 +7,10 @@ package tailssh
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/netip"
+	"os"
 	"os/user"
 	"slices"
 	"strings"
@@ -73,11 +76,10 @@ func newTestSession(t *testing.T, acceptEnv []string, clientEnviron []string) *s
 }
 
 // TestForwardedEnvSecretNotOnArgv is the core security regression test for the
-// acceptEnv secret leak: a forwarded value must be delivered via the child's
-// environment (cmd.Env) and must appear nowhere on the command line (cmd.Args),
-// which is logged at session start and visible in /proc/<pid>/cmdline. Neither
-// the value nor the (potentially sensitive) key name may appear on the argv;
-// the key names travel via the allowedEnvKeysEnv environment variable instead.
+// acceptEnv secret leak: a forwarded value must be returned for delivery via
+// an inherited file, and must appear neither on the command line (cmd.Args,
+// logged at session start and visible in /proc/<pid>/cmdline) nor in the
+// privileged child's environment (see incubatorEnv).
 func TestForwardedEnvSecretNotOnArgv(t *testing.T) {
 	const secret = "s3cr3t-token-value"
 	ss := newTestSession(t,
@@ -90,18 +92,13 @@ func TestForwardedEnvSecretNotOnArgv(t *testing.T) {
 		t.Fatalf("newIncubatorCommand: %v", err)
 	}
 
-	// The value must be returned for delivery via the environment...
+	// The pair must be returned for delivery via the inherited file, and the
+	// argv must name the fd to read it from.
 	if !slices.Contains(forwardedEnv, "GITLAB_API_TOKEN="+secret) {
 		t.Errorf("forwardedEnv = %q, want it to contain the forwarded secret", forwardedEnv)
 	}
-	// ...and it must end up in the child's actual environment, together with
-	// the allowedEnvKeysEnv entry naming the forwarded key.
-	env := ss.incubatorEnv(forwardedEnv)
-	if !slices.Contains(env, "GITLAB_API_TOKEN="+secret) {
-		t.Errorf("incubatorEnv did not contain the forwarded secret; got %q", env)
-	}
-	if !slices.Contains(env, allowedEnvKeysEnv+"=GITLAB_API_TOKEN") {
-		t.Errorf("incubatorEnv did not carry the key name via %s; got %q", allowedEnvKeysEnv, env)
+	if !slices.Contains(cmd.Args, "--env-fd=3") {
+		t.Errorf("cmd.Args = %q, want --env-fd=3", cmd.Args)
 	}
 
 	// Neither the secret value nor the key name may appear anywhere on the argv.
@@ -112,163 +109,140 @@ func TestForwardedEnvSecretNotOnArgv(t *testing.T) {
 	if strings.Contains(argv, "GITLAB_API_TOKEN") {
 		t.Errorf("forwarded key name leaked onto cmd.Args: %q", cmd.Args)
 	}
-}
 
-// TestForwardedEnvKeysSpoofRejected checks the trust boundary end-to-end: a
-// client that tries to forward the parent->child bookkeeping variable
-// (allowedEnvKeysEnv), or a key containing the "," allowlist separator, under a
-// wildcard acceptEnv policy must not be able to inject entries into the
-// incubator's env. filterEnv drops both, so newIncubatorCommand never forwards
-// them and the only allowedEnvKeysEnv entry in the child env is the one the
-// parent set for the legitimately-accepted keys.
-func TestForwardedEnvKeysSpoofRejected(t *testing.T) {
-	ss := newTestSession(t,
-		[]string{"*"}, // permissive policy: the worst case for spoofing
-		[]string{
-			allowedEnvKeysEnv + "=EVIL1,EVIL2", // name collision attempt
-			"A,B=x",                            // comma-in-key injection attempt
-			"LEGIT=ok",                         // a genuinely accepted var
-		},
-	)
-
-	_, forwardedEnv, err := ss.newIncubatorCommand(logger.Discard)
-	if err != nil {
-		t.Fatalf("newIncubatorCommand: %v", err)
-	}
-
-	// Only the legitimate variable is forwarded; neither spoof survives filtering.
-	if !slices.Contains(forwardedEnv, "LEGIT=ok") {
-		t.Errorf("forwardedEnv = %q, want it to contain LEGIT=ok", forwardedEnv)
-	}
-	for _, kv := range forwardedEnv {
-		if k, _, _ := strings.Cut(kv, "="); reservedEnvKey(k) {
-			t.Errorf("reserved/injecting key %q was forwarded: %q", k, forwardedEnv)
+	// The privileged child's environment must not contain the forwarded pair.
+	for _, kv := range ss.incubatorEnv() {
+		if strings.Contains(kv, secret) {
+			t.Errorf("forwarded pair present in child environment: %q", kv)
 		}
-	}
-
-	// In the assembled child env there is exactly one allowedEnvKeysEnv entry
-	// (the parent's), and it names only the legitimate key.
-	env := ss.incubatorEnv(forwardedEnv)
-	var bookkeeping []string
-	for _, kv := range env {
-		if k, _, _ := strings.Cut(kv, "="); k == allowedEnvKeysEnv {
-			bookkeeping = append(bookkeeping, kv)
-		}
-	}
-	if want := []string{allowedEnvKeysEnv + "=LEGIT"}; !slices.Equal(bookkeeping, want) {
-		t.Errorf("bookkeeping entries = %q, want %q", bookkeeping, want)
-	}
-
-	// And the child-side reconstruction (stripAllowedEnvKeys, shared by both
-	// platforms' forwardedEnviron) yields neither spoofed name in the su -w
-	// allowlist, and strips the bookkeeping var back out entirely.
-	strippedEnv, allowedKeys := stripAllowedEnvKeys(slices.Clone(env))
-	for _, kv := range strippedEnv {
-		if k, _, _ := strings.Cut(kv, "="); k == allowedEnvKeysEnv {
-			t.Errorf("%s survived stripping: %q", allowedEnvKeysEnv, strippedEnv)
-		}
-	}
-	for _, bad := range []string{"EVIL1", "EVIL2", "A", "B"} {
-		if slices.Contains(allowedKeys, bad) {
-			t.Errorf("injected key %q reached su -w allowlist %q", bad, allowedKeys)
-		}
-	}
-	if !slices.Contains(allowedKeys, "LEGIT") {
-		t.Errorf("legitimate key LEGIT missing from allowlist %q", allowedKeys)
 	}
 }
 
-// TestIncubatorEnvNoReplace pins the collision rule for incubatorEnv: a
-// client-forwarded variable whose key collides with a server-set value (PATH,
-// HOME, USER, SHELL, SSH_CLIENT, ...) is dropped. Dropped keys are also
-// omitted from the allowedEnvKeysEnv bookkeeping entry.
-func TestIncubatorEnvNoReplace(t *testing.T) {
+// TestIncubatorEnvServerOnly verifies that no client-forwarded variable enters
+// the privileged child's environment, even under a wildcard acceptEnv policy:
+// cmd.Env carries only server-chosen values and the client's TERM/LANG/LC_*
+// (matching OpenSSH's default AcceptEnv). Forwarded pairs travel via an
+// inherited file instead (see forwardedEnvFile), so even names like PATH and
+// GODEBUG that are unsafe in the privileged child can still be delivered to
+// the user's session.
+func TestIncubatorEnvServerOnly(t *testing.T) {
 	ss := newTestSession(t,
 		[]string{"*"},
 		[]string{
 			"PATH=/client/evil",
 			"HOME=/tmp/evil",
-			"USER=root",
-			"SHELL=/bin/evil",
-			"SSH_CLIENT=198.51.100.9 1 2",
+			"GODEBUG=asyncpreemptoff=1",
 			"GIT_TOKEN=fromclient",
+			"TERM=xterm-256color", // accepted via acceptEnvPair, not filterEnv
 		},
 	)
 	_, forwardedEnv, err := ss.newIncubatorCommand(logger.Discard)
 	if err != nil {
 		t.Fatalf("newIncubatorCommand: %v", err)
 	}
-	env := ss.incubatorEnv(forwardedEnv)
+	env := ss.incubatorEnv()
 
-	// Each server-set key appears exactly once, with the server's value
-	for _, key := range []string{"PATH", "HOME", "USER", "SHELL", "SSH_CLIENT", "SSH_CONNECTION"} {
-		var vals []string
-		for _, kv := range env {
-			if k, v, ok := strings.Cut(kv, "="); ok && k == key {
-				vals = append(vals, v)
+	for _, kv := range env {
+		for _, evil := range []string{"/client/evil", "/tmp/evil", "asyncpreemptoff", "fromclient"} {
+			if strings.Contains(kv, evil) {
+				t.Errorf("client-controlled value %q present in child environment: %q", evil, env)
 			}
 		}
-		if len(vals) != 1 {
-			t.Errorf("%s appears %d times in env (values %q); want exactly one server-set value", key, len(vals), vals)
-			continue
-		}
-		if strings.Contains(vals[0], "evil") || vals[0] == "root" || strings.HasPrefix(vals[0], "198.51.100.9") {
-			t.Errorf("%s overridden by client value %q", key, vals[0])
+	}
+	// USER/HOME come from the server; TERM is the one client-controlled value
+	// allowed in (OpenSSH parity).
+	for _, want := range []string{"USER=alice", "HOME=/home/alice", "TERM=xterm-256color"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("%q missing from child environment: %q", want, env)
 		}
 	}
-
-	// Non-colliding forwarded vars are still delivered, and only delivered
-	// names appear in the bookkeeping entry.
-	if !slices.Contains(env, "GIT_TOKEN=fromclient") {
-		t.Errorf("non-colliding forwarded var missing from env: %q", env)
-	}
-	for _, kv := range env {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == allowedEnvKeysEnv && v != "GIT_TOKEN" {
-			t.Errorf("%s=%q, want only GIT_TOKEN (dropped collisions must not be named)", allowedEnvKeysEnv, v)
+	// filterEnv accepted the pairs for fd delivery to the user's session.
+	for _, want := range []string{"GIT_TOKEN=fromclient", "GODEBUG=asyncpreemptoff=1", "PATH=/client/evil"} {
+		if !slices.Contains(forwardedEnv, want) {
+			t.Errorf("%q missing from forwardedEnv: %q", want, forwardedEnv)
 		}
 	}
 }
 
-// TestForwardedEnvironAllowedKeys verifies that the incubator reconstructs the
-// su -w allowlist from the (non-secret) key names carried in the allowedEnvKeysEnv
-// environment variable, always including SSH_AUTH_SOCK, strips that bookkeeping
-// variable from the environment handed to the user's process, and never depends
-// on anything being present on the command line.
-func TestForwardedEnvironAllowedKeys(t *testing.T) {
-	tests := []struct {
-		name        string
-		allowedKeys string // value of allowedEnvKeysEnv, or "" to leave it unset
-		wantKeys    []string
-	}{
-		{
-			name:        "unset",
-			allowedKeys: "",
-			wantKeys:    []string{"SSH_AUTH_SOCK"},
-		},
-		{
-			name:        "some_keys",
-			allowedKeys: "GIT_ENV_VAR,EXACT_MATCH",
-			wantKeys:    []string{"SSH_AUTH_SOCK", "GIT_ENV_VAR", "EXACT_MATCH"},
-		},
+// TestForwardedEnvFileRoundTrip verifies the parent-side payload file: the
+// JSON-encoded pairs are readable from the start of an anonymous, unlinked
+// file, and no file is created when there is nothing to forward.
+func TestForwardedEnvFileRoundTrip(t *testing.T) {
+	f, err := forwardedEnvFile(nil)
+	if err != nil || f != nil {
+		t.Fatalf("forwardedEnvFile(nil) = %v, %v; want nil, nil", f, err)
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.allowedKeys != "" {
-				t.Setenv(allowedEnvKeysEnv, tc.allowedKeys)
-			}
-			gotEnv, gotKeys, err := incubatorArgs{}.forwardedEnviron()
-			if err != nil {
-				t.Fatalf("forwardedEnviron: %v", err)
-			}
-			if !slices.Equal(gotKeys, tc.wantKeys) {
-				t.Errorf("allowedExtraKeys = %q, want %q", gotKeys, tc.wantKeys)
-			}
-			// The bookkeeping variable must never leak into the child's env.
-			for _, kv := range gotEnv {
-				if strings.HasPrefix(kv, allowedEnvKeysEnv+"=") {
-					t.Errorf("%s leaked into child environment: %q", allowedEnvKeysEnv, kv)
-				}
-			}
-		})
+
+	pairs := []string{"GITLAB_API_TOKEN=s3cr3t", "PATH=/client/bin"}
+	f, err = forwardedEnvFile(pairs)
+	if err != nil {
+		t.Fatalf("forwardedEnvFile: %v", err)
+	}
+
+	// The file must already be unlinked: reachable only via the fd.
+	if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+		t.Errorf("payload file %q still exists in the filesystem", f.Name())
+	}
+
+	// The child decodes the same pairs from the inherited fd (which
+	// loadForwardedEnv closes).
+	ia := incubatorArgs{envFD: int(f.Fd())}
+	if err := ia.loadForwardedEnv(); err != nil {
+		t.Fatalf("loadForwardedEnv: %v", err)
+	}
+	if !slices.Equal(ia.forwardedEnv, pairs) {
+		t.Errorf("forwardedEnv = %q, want %q", ia.forwardedEnv, pairs)
+	}
+
+	// forwardedEnviron applies the pairs to the user's environment and names
+	// them in the "su -w" allowlist, alongside SSH_AUTH_SOCK.
+	env, keys := ia.forwardedEnviron()
+	for _, p := range pairs {
+		if !slices.Contains(env, p) {
+			t.Errorf("pair %q missing from forwardedEnviron env", p)
+		}
+	}
+	for _, k := range []string{"SSH_AUTH_SOCK", "GITLAB_API_TOKEN", "PATH"} {
+		if !slices.Contains(keys, k) {
+			t.Errorf("allowlist missing %q: %q", k, keys)
+		}
+	}
+}
+
+// TestLoadForwardedEnvLegacyEncodedEnv covers the deprecated --encoded-env
+// compatibility path: an outdated parent tailscaled passes the accepted
+// environment as a quoted JSON argv flag, and the child must still decode it
+// into the user's environment and the "su -w" allowlist.
+func TestLoadForwardedEnvLegacyEncodedEnv(t *testing.T) {
+	pairs := []string{"GITLAB_API_TOKEN=s3cr3t", "OTHER=1"}
+	raw, _ := json.Marshal(pairs)
+	// Exactly what an old parent puts on the argv.
+	ia, err := parseIncubatorArgs([]string{"--groups=1000", "--encoded-env=" + fmt.Sprintf("%q", raw)})
+	if err != nil {
+		t.Fatalf("parseIncubatorArgs: %v", err)
+	}
+	if err := ia.loadForwardedEnv(); err != nil {
+		t.Fatalf("loadForwardedEnv: %v", err)
+	}
+	if !slices.Equal(ia.forwardedEnv, pairs) {
+		t.Errorf("forwardedEnv = %q, want %q", ia.forwardedEnv, pairs)
+	}
+
+	env, keys := ia.forwardedEnviron()
+	for _, p := range pairs {
+		if !slices.Contains(env, p) {
+			t.Errorf("legacy pair %q missing from env", p)
+		}
+	}
+	for _, k := range []string{"SSH_AUTH_SOCK", "GITLAB_API_TOKEN", "OTHER"} {
+		if !slices.Contains(keys, k) {
+			t.Errorf("allowlist missing %q: %q", k, keys)
+		}
+	}
+
+	// Malformed values are rejected.
+	bad := incubatorArgs{encodedEnv: "%q-not-json"}
+	if err := bad.loadForwardedEnv(); err == nil {
+		t.Errorf("malformed encodedEnv: got nil error")
 	}
 }

@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/go4org/plan9netshell"
 	"github.com/pkg/sftp"
 	"tailscale.com/cmd/tailscaled/childproc"
 	"tailscale.com/tailcfg"
@@ -44,13 +43,10 @@ func init() {
 //
 // It also returns forwardedEnv, the client-forwarded environment variables
 // accepted by the acceptEnv policy. These may contain secrets, so the caller
-// must pass them to the child via its environment (cmd.Env) rather than on the
-// command line. See incubator.go's newIncubatorCommand for the
-// full rationale.
+// passes them to the child via an inherited file rather than the command line
+// or environment.
 //
-// The returned Cmd.Env is guaranteed to be nil; the caller must populate it,
-// typically by passing the returned forwardedEnv to the shared
-// appendForwardedEnv helper.
+// The returned Cmd.Env is guaranteed to be nil; the caller must populate it.
 func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forwardedEnv []string, err error) {
 	defer func() {
 		if cmd != nil && cmd.Env != nil {
@@ -133,11 +129,9 @@ func (ss *sshSession) newIncubatorCommand(logf logger.Logf) (cmd *exec.Cmd, forw
 		}
 
 		if len(env) > 0 {
-			// The accepted environment may contain secrets, in both the
-			// values and the key names, so neither is placed on the argv;
-			// doing so would leak them via /proc/<pid>/cmdline. The values
-			// travel via the child's environment (cmd.Env, see launchProcess),
-			// and the key names via the allowedEnvKeysEnv environment variable.
+			// The accepted environment may contain secrets, so it travels via an
+			// inherited file (created by the caller). The fd number is not sensitive.
+			incubatorArgs = append(incubatorArgs, fmt.Sprintf("--env-fd=%d", forwardedEnvChildFD))
 			forwardedEnv = env
 		}
 	}
@@ -175,10 +169,15 @@ type incubatorArgs struct {
 	forceV1Behavior    bool
 	debugTest          bool
 	isSELinuxEnforcing bool
-	// DEPRECATESD: encodedEnv is deprecated and must not be used by new code.
+	// DEPRECATED: encodedEnv is deprecated and must not be used by new code.
 	// It is parsed only so this child keeps working when exec'd by an
 	// outdated parent tailscaled that still passes it.
 	encodedEnv string
+	// envFD is the file descriptor to read the forwarded environment from
+	// (a JSON array of KEY=VALUE pairs), or -1 if none.
+	envFD int
+	// forwardedEnv holds the pairs loaded by loadForwardedEnv.
+	forwardedEnv []string
 }
 
 func parseIncubatorArgs(args []string) (incubatorArgs, error) {
@@ -199,40 +198,48 @@ func parseIncubatorArgs(args []string) (incubatorArgs, error) {
 	flags.BoolVar(&ia.isSELinuxEnforcing, "is-selinux-enforcing", false, "whether SELinux is in enforcing mode")
 	// DEPRECATED: retained for version-skew compatibility only. DO NOT USE.
 	flags.StringVar(&ia.encodedEnv, "encoded-env", "", "deprecated; do not use")
+	flags.IntVar(&ia.envFD, "env-fd", -1, "file descriptor to read the forwarded environment from (JSON array of KEY=VALUE pairs)")
 	flags.Parse(args)
 	return ia, nil
 }
 
-func (ia incubatorArgs) forwardedEnviron() ([]string, string, error) {
-	// SSH_AUTH_SOCK is allowlisted here rather than named by the parent
-	// because old parents set it without naming any keys.
+// loadForwardedEnv reads the client-forwarded environment pairs into ia.forwardedEnv, from the
+// inherited file named by --env-fd. The pairs only enter the su/login/shell environment,
+// never this process's own environment.
+func (ia *incubatorArgs) loadForwardedEnv() error {
+	var pairs []string
+	switch {
+	case ia.envFD >= 0:
+		f := os.NewFile(uintptr(ia.envFD), "forwarded-env")
+		defer f.Close()
+		if err := json.NewDecoder(f).Decode(&pairs); err != nil {
+			return fmt.Errorf("unable to read forwarded environment: %w", err)
+		}
+	case ia.encodedEnv != "": // Legacy path to support an outdated parent tailscaled
+		if unquoted, err := strconv.Unquote(ia.encodedEnv); err != nil {
+			return fmt.Errorf("unable to parse encodedEnv %q: %w", ia.encodedEnv, err)
+		} else if err := json.Unmarshal([]byte(unquoted), &pairs); err != nil {
+			return fmt.Errorf("unable to parse encodedEnv %q: %w", ia.encodedEnv, err)
+		}
+	}
+	ia.forwardedEnv = pairs
+	return nil
+}
+
+// forwardedEnviron returns the environment to hand to the user's process (the
+// current environment plus the client-forwarded pairs) and the comma-separated
+// allowlist of forwarded key names, plus SSH_AUTH_SOCK.
+func (ia incubatorArgs) forwardedEnviron() ([]string, string) {
 	allowListKeys := []string{"SSH_AUTH_SOCK"}
 
-	// The parent forwards the accepted env var names via allowedEnvKeysEnv
-	// rather than on the argv, to keep them out of /proc/<pid>/cmdline. Strip
-	// that bookkeeping variable from the environment we hand to the user's
-	// process, and use its value to extend the allowlist.
-	environ, keys := stripAllowedEnvKeys(os.Environ())
-	allowListKeys = append(allowListKeys, keys...)
-
-	if ia.encodedEnv != "" { // Legacy path for an outdated parent tailscaled
-		unquoted, err := strconv.Unquote(ia.encodedEnv)
-		if err != nil {
-			return nil, "", fmt.Errorf("unable to parse encodedEnv %q: %w", ia.encodedEnv, err)
-		}
-		var extraEnviron []string
-		if err := json.Unmarshal([]byte(unquoted), &extraEnviron); err != nil {
-			return nil, "", fmt.Errorf("unable to parse encodedEnv %q: %w", ia.encodedEnv, err)
-		}
-		environ = append(environ, extraEnviron...)
-		for _, kv := range extraEnviron {
-			if k, _, ok := strings.Cut(kv, "="); ok {
-				allowListKeys = append(allowListKeys, k)
-			}
+	environ := append(os.Environ(), ia.forwardedEnv...)
+	for _, kv := range ia.forwardedEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			allowListKeys = append(allowListKeys, k)
 		}
 	}
 
-	return environ, strings.Join(allowListKeys, ","), nil
+	return environ, strings.Join(allowListKeys, ",")
 }
 
 func beNetshell(args []string) error {
@@ -264,6 +271,9 @@ func beIncubator(args []string) error {
 	if ia.encodedEnv != "" {
 		log.Printf("WARNING: tailscaled be-child: accepted SSH environment variables were passed via the deprecated --encoded-env flag; " +
 			"the running tailscaled is outdated. Update tailscaled to the latest version and restart for the latest security fixes.")
+	}
+	if err := ia.loadForwardedEnv(); err != nil {
+		return err
 	}
 	if ia.isSFTP && ia.isShell {
 		return fmt.Errorf("--sftp and --shell are mutually exclusive")
@@ -327,14 +337,11 @@ func serveSFTP() error {
 // login shell.
 func handleSSHInProcess(dlogf logger.Logf, ia incubatorArgs) error {
 
-	environ, _, err := ia.forwardedEnviron()
-	if err != nil {
-		return err
-	}
+	environ, _ := ia.forwardedEnviron()
 
 	dlogf("running /bin/rc -c %q", ia.cmd)
 	cmd := newCommand("/bin/rc", environ, []string{"-c", ia.cmd})
-	err = cmd.Run()
+	err := cmd.Run()
 	if ee, ok := err.(*exec.ExitError); ok {
 		ps := ee.ProcessState
 		code := ps.ExitCode()
@@ -392,10 +399,16 @@ func (ss *sshSession) launchProcess() error {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("SSH_AUTH_SOCK=%s", ss.agentListener.Addr()))
 	}
 
-	// Client-forwarded environment variables travel via the environment
-	// (not the argv) to keep their values and names out of process listings
-	// and logs.
-	cmd.Env = appendForwardedEnv(cmd.Env, forwardedEnv)
+	// Client-forwarded environment variables may contain secrets, so they
+	// are passed to the child via an inherited file.
+	if len(forwardedEnv) > 0 {
+		envFile, err := forwardedEnvFile(forwardedEnv)
+		if err != nil {
+			return err
+		}
+		defer envFile.Close()
+		cmd.ExtraFiles = []*os.File{envFile}
+	}
 
 	return ss.startWithStdPipes()
 }
