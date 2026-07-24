@@ -24,6 +24,9 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
+	"tailscale.com/tailcfg/peercap"
+	"tailscale.com/tailcfg/selfcap"
 	"tailscale.com/types/views"
 )
 
@@ -886,8 +889,8 @@ func TestServeDevConfigMutations(t *testing.T) {
 					Self: &ipnstate.PeerStatus{
 						DNSName: "foo.test.ts.net",
 						CapMap: tailcfg.NodeCapMap{
-							tailcfg.NodeAttrFunnel:                            nil,
-							tailcfg.CapabilityFunnelPorts + "?ports=443,8443": nil,
+							nodeattr.Funnel:                         nil,
+							selfcap.FunnelPorts + "?ports=443,8443": nil,
 						},
 						Tags: ptrToReadOnlySlice([]string{"some-tag"}),
 					},
@@ -931,7 +934,7 @@ func TestServeDevConfigMutations(t *testing.T) {
 							"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
 								"/": {
 									Proxy:         "http://127.0.0.1:3000",
-									AcceptAppCaps: []tailcfg.PeerCapability{"example.com/cap/foo"},
+									AcceptAppCaps: []peercap.PeerCapability{"example.com/cap/foo"},
 								},
 							}},
 						},
@@ -945,7 +948,7 @@ func TestServeDevConfigMutations(t *testing.T) {
 							"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
 								"/": {
 									Proxy:         "http://127.0.0.1:3000",
-									AcceptAppCaps: []tailcfg.PeerCapability{"example.com/cap/foo", "example.com/cap/bar"},
+									AcceptAppCaps: []peercap.PeerCapability{"example.com/cap/foo", "example.com/cap/bar"},
 								},
 							}},
 						},
@@ -959,7 +962,7 @@ func TestServeDevConfigMutations(t *testing.T) {
 							"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
 								"/": {
 									Proxy:         "http://127.0.0.1:3000",
-									AcceptAppCaps: []tailcfg.PeerCapability{"example.com/cap/bar"},
+									AcceptAppCaps: []peercap.PeerCapability{"example.com/cap/bar"},
 								},
 							}},
 						},
@@ -1189,37 +1192,37 @@ func TestAcceptSetAppCapsFlag(t *testing.T) {
 		inputs           []string
 		expectErr        bool
 		expectErrToMatch *regexp.Regexp
-		expectedValue    []tailcfg.PeerCapability
+		expectedValue    []peercap.PeerCapability
 	}{
 		{
 			name:          "valid_simple",
 			inputs:        []string{"example.com/name"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"example.com/name"},
+			expectedValue: []peercap.PeerCapability{"example.com/name"},
 		},
 		{
 			name:          "valid_unicode",
 			inputs:        []string{"bücher.de/something"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"bücher.de/something"},
+			expectedValue: []peercap.PeerCapability{"bücher.de/something"},
 		},
 		{
 			name:          "more_valid_unicode",
 			inputs:        []string{"example.tw/某某某"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"example.tw/某某某"},
+			expectedValue: []peercap.PeerCapability{"example.tw/某某某"},
 		},
 		{
 			name:          "valid_path_slashes",
 			inputs:        []string{"domain.com/path/to/name"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"domain.com/path/to/name"},
+			expectedValue: []peercap.PeerCapability{"domain.com/path/to/name"},
 		},
 		{
 			name:          "valid_multiple_sets",
 			inputs:        []string{"one.com/foo,two.com/bar"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"one.com/foo", "two.com/bar"},
+			expectedValue: []peercap.PeerCapability{"one.com/foo", "two.com/bar"},
 		},
 		{
 			name:          "valid_empty_string",
@@ -1238,7 +1241,7 @@ func TestAcceptSetAppCapsFlag(t *testing.T) {
 			name:          "valid_subdomain",
 			inputs:        []string{"sub.domain.com/name"},
 			expectErr:     false,
-			expectedValue: []tailcfg.PeerCapability{"sub.domain.com/name"},
+			expectedValue: []peercap.PeerCapability{"sub.domain.com/name"},
 		},
 		{
 			name:             "invalid_no_path",
@@ -1259,13 +1262,13 @@ func TestAcceptSetAppCapsFlag(t *testing.T) {
 			inputs:           []string{"one.com/foo,bad/bar,two.com/baz"},
 			expectErr:        true,
 			expectErrToMatch: regexp.MustCompile(`"bad/bar"`),
-			expectedValue:    []tailcfg.PeerCapability{"one.com/foo"}, // Parsing will stop after first error
+			expectedValue:    []peercap.PeerCapability{"one.com/foo"}, // Parsing will stop after first error
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			var v []tailcfg.PeerCapability
+			var v []peercap.PeerCapability
 			flag := &acceptAppCapsFlag{Value: &v}
 
 			var err error
@@ -1531,7 +1534,7 @@ func TestMessageForPort(t *testing.T) {
 				CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "test.ts.net"},
 				Self: &ipnstate.PeerStatus{
 					CapMap: tailcfg.NodeCapMap{
-						tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
+						nodeattr.ServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
 					},
 				},
 			},
@@ -1575,7 +1578,7 @@ func TestMessageForPort(t *testing.T) {
 				CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "test.ts.net"},
 				Self: &ipnstate.PeerStatus{
 					CapMap: tailcfg.NodeCapMap{
-						tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
+						nodeattr.ServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
 					},
 				},
 			},
@@ -1619,7 +1622,7 @@ func TestMessageForPort(t *testing.T) {
 				CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "test.ts.net"},
 				Self: &ipnstate.PeerStatus{
 					CapMap: tailcfg.NodeCapMap{
-						tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
+						nodeattr.ServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
 					},
 				},
 			},
@@ -1654,7 +1657,7 @@ func TestMessageForPort(t *testing.T) {
 				CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "test.ts.net"},
 				Self: &ipnstate.PeerStatus{
 					CapMap: tailcfg.NodeCapMap{
-						tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
+						nodeattr.ServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
 					},
 				},
 			},
@@ -1689,7 +1692,7 @@ func TestMessageForPort(t *testing.T) {
 				CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "test.ts.net"},
 				Self: &ipnstate.PeerStatus{
 					CapMap: tailcfg.NodeCapMap{
-						tailcfg.NodeAttrServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
+						nodeattr.ServiceHost: []tailcfg.RawMessage{svcIPMapJSONRawMSG},
 					},
 				},
 			},

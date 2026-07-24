@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
 	"tailscale.com/tstest/natlab/vmtest"
 	"tailscale.com/tstest/natlab/vnet"
 )
@@ -241,7 +242,7 @@ func TestNonTailscaleCGNATEndpoint(t *testing.T) {
 		vmtest.OS(vmtest.Gokrazy))
 	n1 := env.AddNode("node-1",
 		cgnatNW,
-		tailcfg.NodeCapMap{tailcfg.NodeAttrDisableLinuxCGNATDropRule: nil},
+		tailcfg.NodeCapMap{nodeattr.DisableLinuxCGNATDropRule: nil},
 		vmtest.OS(vmtest.Gokrazy))
 
 	env.Start()

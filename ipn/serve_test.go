@@ -8,24 +8,27 @@ import (
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
+	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/tailcfg/selfcap"
 )
 
 func TestCheckFunnelAccess(t *testing.T) {
-	caps := func(c ...tailcfg.NodeCapability) []tailcfg.NodeCapability { return c }
-	const portAttr tailcfg.NodeCapability = "https://tailscale.com/cap/funnel-ports?ports=443,8080-8090,8443,"
+	caps := func(c ...nodecap.NodeCapability) []nodecap.NodeCapability { return c }
+	const portAttr nodecap.NodeCapability = "https://tailscale.com/cap/funnel-ports?ports=443,8080-8090,8443,"
 	tests := []struct {
 		port    uint16
-		caps    []tailcfg.NodeCapability
+		caps    []nodecap.NodeCapability
 		wantErr bool
 	}{
 		{443, caps(portAttr), true}, // No "funnel" attribute
-		{443, caps(portAttr, tailcfg.NodeAttrFunnel), true},
-		{443, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), false},
-		{8443, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), false},
-		{8321, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), true},
-		{8083, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), false},
-		{8091, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), true},
-		{3000, caps(portAttr, tailcfg.CapabilityHTTPS, tailcfg.NodeAttrFunnel), true},
+		{443, caps(portAttr, nodeattr.Funnel), true},
+		{443, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), false},
+		{8443, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), false},
+		{8321, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), true},
+		{8083, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), false},
+		{8091, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), true},
+		{3000, caps(portAttr, selfcap.HTTPS, nodeattr.Funnel), true},
 	}
 	for _, tt := range tests {
 		cm := tailcfg.NodeCapMap{}

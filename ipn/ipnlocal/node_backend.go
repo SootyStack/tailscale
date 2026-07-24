@@ -25,6 +25,9 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
+	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/tailcfg/peercap"
 	"tailscale.com/types/dnstype"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -228,13 +231,13 @@ func (nb *nodeBackend) SelfUserID() tailcfg.UserID {
 }
 
 // SelfHasCap reports whether the specified capability was granted to the self node in the most recent netmap.
-func (nb *nodeBackend) SelfHasCap(wantCap tailcfg.NodeCapability) bool {
+func (nb *nodeBackend) SelfHasCap(wantCap nodecap.NodeCapability) bool {
 	return nb.SelfHasCapOr(wantCap, false)
 }
 
 // SelfHasCapOr is like [nodeBackend.SelfHasCap], but returns the specified default value
 // if the netmap is not available yet.
-func (nb *nodeBackend) SelfHasCapOr(wantCap tailcfg.NodeCapability, def bool) bool {
+func (nb *nodeBackend) SelfHasCapOr(wantCap nodecap.NodeCapability, def bool) bool {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
 	if nb.netMap == nil {
@@ -505,7 +508,7 @@ func (nb *nodeBackend) PeerCapsForService(src netip.Addr, svcName tailcfg.Servic
 
 // PeerHasCap reports whether the peer contains the given capability string,
 // with any value(s).
-func (nb *nodeBackend) PeerHasCap(peer tailcfg.NodeView, wantCap tailcfg.PeerCapability) bool {
+func (nb *nodeBackend) PeerHasCap(peer tailcfg.NodeView, wantCap peercap.PeerCapability) bool {
 	if !peer.Valid() {
 		return false
 	}
@@ -520,7 +523,7 @@ func (nb *nodeBackend) PeerHasCap(peer tailcfg.NodeView, wantCap tailcfg.PeerCap
 	return false
 }
 
-func (nb *nodeBackend) peerHasCapLocked(addr netip.Addr, wantCap tailcfg.PeerCapability) bool {
+func (nb *nodeBackend) peerHasCapLocked(addr netip.Addr, wantCap peercap.PeerCapability) bool {
 	return nb.peerCapsLocked(addr).HasCapability(wantCap)
 }
 
@@ -567,7 +570,7 @@ func (nb *nodeBackend) PeerIsReachable(rp RouteCheckReport, p tailcfg.NodeView) 
 	self := nm.SelfNode
 	useRouteCheck := isRouteCheckEnabled(self)
 
-	if !useRouteCheck && !self.HasCap(tailcfg.NodeAttrClientSideReachability) {
+	if !useRouteCheck && !self.HasCap(nodeattr.ClientSideReachability) {
 		// Legacy behavior is to always trust the control plane, which
 		// isn’t always correct because the peer could be slow to check
 		// in so that control marks it as offline.
@@ -580,7 +583,7 @@ func (nb *nodeBackend) PeerIsReachable(rp RouteCheckReport, p tailcfg.NodeView) 
 		return true
 	}
 
-	if !useRouteCheck && !self.HasCap(tailcfg.NodeAttrClientSideReachabilityRouteCheck) {
+	if !useRouteCheck && !self.HasCap(nodeattr.ClientSideReachabilityRouteCheck) {
 		// TODO(sfllaw): The following does not actually test for client-side
 		// reachability. This would require a mechanism that tracks whether the
 		// current node can actually reach this peer, either because they are
@@ -1199,7 +1202,7 @@ func (nb *nodeBackend) magicDNSHostAddrs(fqdn dnsname.FQDN) (ips []netip.Addr, o
 		!nm.GetAddresses().ContainsFunc(tsaddr.PrefixIs4) {
 		flags |= selfV6Only
 	}
-	if nm.AllCaps.Contains(tailcfg.NodeAttrMagicDNSPeerAAAA) {
+	if nm.AllCaps.Contains(nodeattr.MagicDNSPeerAAAA) {
 		flags |= wantAAAA
 	}
 	return magicDNSAddrs(n.Addresses(), flags), true
@@ -1242,9 +1245,9 @@ func (nb *nodeBackend) magicDNSSubdomainHost(fqdn dnsname.FQDN) bool {
 		return false
 	}
 	if nm := nb.netMap; nm != nil && nm.SelfNode.Valid() && nm.SelfNode.ID() == n.ID() {
-		return nm.AllCaps.Contains(tailcfg.NodeAttrDNSSubdomainResolve)
+		return nm.AllCaps.Contains(nodeattr.DNSSubdomainResolve)
 	}
-	return n.CapMap().Contains(tailcfg.NodeAttrDNSSubdomainResolve)
+	return n.CapMap().Contains(nodeattr.DNSSubdomainResolve)
 }
 
 // nodeByFQDNLocked returns the node (peer or self) with the given
@@ -1442,7 +1445,7 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 		addrFlags |= selfV6Only
 		dcfg.OnlyIPv6 = true
 	}
-	if nm.AllCaps.Contains(tailcfg.NodeAttrMagicDNSPeerAAAA) {
+	if nm.AllCaps.Contains(nodeattr.MagicDNSPeerAAAA) {
 		addrFlags |= wantAAAA
 	}
 

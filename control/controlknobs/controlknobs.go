@@ -12,6 +12,7 @@ import (
 
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
 	"tailscale.com/types/opt"
 )
 
@@ -150,37 +151,37 @@ func (k *Knobs) UpdateFromNodeAttributes(capMap tailcfg.NodeCapMap) {
 	}
 	has := capMap.Contains
 	var (
-		disableUPnP                          = has(tailcfg.NodeAttrDisableUPnP)
-		randomizeClientPort                  = has(tailcfg.NodeAttrRandomizeClientPort)
-		disableDeltaUpdates                  = has(tailcfg.NodeAttrDisableDeltaUpdates)
+		disableUPnP                          = has(nodeattr.DisableUPnP)
+		randomizeClientPort                  = has(nodeattr.RandomizeClientPort)
+		disableDeltaUpdates                  = has(nodeattr.DisableDeltaUpdates)
 		oneCGNAT                             opt.Bool
-		forceBackgroundSTUN                  = has(tailcfg.NodeAttrDebugForceBackgroundSTUN)
-		peerMTUEnable                        = has(tailcfg.NodeAttrPeerMTUEnable)
-		dnsForwarderDisableTCPRetries        = has(tailcfg.NodeAttrDNSForwarderDisableTCPRetries)
-		silentDisco                          = has(tailcfg.NodeAttrSilentDisco)
-		forceIPTables                        = has(tailcfg.NodeAttrLinuxMustUseIPTables)
-		forceNfTables                        = has(tailcfg.NodeAttrLinuxMustUseNfTables)
-		probeUDPLifetime                     = has(tailcfg.NodeAttrProbeUDPLifetime)
-		appCStoreRoutes                      = has(tailcfg.NodeAttrStoreAppCRoutes)
-		userDialUseRoutes                    = has(tailcfg.NodeAttrUserDialUseRoutes)
-		disableSplitDNSWhenNoCustomResolvers = has(tailcfg.NodeAttrDisableSplitDNSWhenNoCustomResolvers)
-		disableLocalDNSOverrideViaNRPT       = has(tailcfg.NodeAttrDisableLocalDNSOverrideViaNRPT)
-		disableCaptivePortalDetection        = has(tailcfg.NodeAttrDisableCaptivePortalDetection)
-		disableSkipStatusQueue               = has(tailcfg.NodeAttrDisableSkipStatusQueue)
-		disableHostsFileUpdates              = has(tailcfg.NodeAttrDisableHostsFileUpdates)
-		forceRegisterMagicDNSIPv4Only        = has(tailcfg.NodeAttrForceRegisterMagicDNSIPv4Only)
-		emitRuntimeMetrics                   = has(tailcfg.NodeAttrEmitRuntimeMetrics)
-		disableUDPGRO                        = has(tailcfg.NodeAttrDisableUDPGRO)
-		disableUDPGSO                        = has(tailcfg.NodeAttrDisableUDPGSO)
-		disableTUNUDPGRO                     = has(tailcfg.NodeAttrDisableTUNUDPGRO)
-		disableTUNTCPGRO                     = has(tailcfg.NodeAttrDisableTUNTCPGRO)
-		neverGSOEqualTail                    = has(tailcfg.NodeAttrNeverGSOEqualTail)
-		cacheNetworkMaps                     = has(tailcfg.NodeAttrCacheNetworkMaps)
+		forceBackgroundSTUN                  = has(nodeattr.DebugForceBackgroundSTUN)
+		peerMTUEnable                        = has(nodeattr.PeerMTUEnable)
+		dnsForwarderDisableTCPRetries        = has(nodeattr.DNSForwarderDisableTCPRetries)
+		silentDisco                          = has(nodeattr.SilentDisco)
+		forceIPTables                        = has(nodeattr.LinuxMustUseIPTables)
+		forceNfTables                        = has(nodeattr.LinuxMustUseNfTables)
+		probeUDPLifetime                     = has(nodeattr.ProbeUDPLifetime)
+		appCStoreRoutes                      = has(nodeattr.StoreAppCRoutes)
+		userDialUseRoutes                    = has(nodeattr.UserDialUseRoutes)
+		disableSplitDNSWhenNoCustomResolvers = has(nodeattr.DisableSplitDNSWhenNoCustomResolvers)
+		disableLocalDNSOverrideViaNRPT       = has(nodeattr.DisableLocalDNSOverrideViaNRPT)
+		disableCaptivePortalDetection        = has(nodeattr.DisableCaptivePortalDetection)
+		disableSkipStatusQueue               = has(nodeattr.DisableSkipStatusQueue)
+		disableHostsFileUpdates              = has(nodeattr.DisableHostsFileUpdates)
+		forceRegisterMagicDNSIPv4Only        = has(nodeattr.ForceRegisterMagicDNSIPv4Only)
+		emitRuntimeMetrics                   = has(nodeattr.EmitRuntimeMetrics)
+		disableUDPGRO                        = has(nodeattr.DisableUDPGRO)
+		disableUDPGSO                        = has(nodeattr.DisableUDPGSO)
+		disableTUNUDPGRO                     = has(nodeattr.DisableTUNUDPGRO)
+		disableTUNTCPGRO                     = has(nodeattr.DisableTUNTCPGRO)
+		neverGSOEqualTail                    = has(nodeattr.NeverGSOEqualTail)
+		cacheNetworkMaps                     = has(nodeattr.CacheNetworkMaps)
 	)
 
-	if has(tailcfg.NodeAttrOneCGNATEnable) {
+	if has(nodeattr.OneCGNATEnable) {
 		oneCGNAT.Set(true)
-	} else if has(tailcfg.NodeAttrOneCGNATDisable) {
+	} else if has(nodeattr.OneCGNATDisable) {
 		oneCGNAT.Set(false)
 	}
 

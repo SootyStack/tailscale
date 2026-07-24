@@ -17,6 +17,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	netroutecheck "tailscale.com/net/routecheck"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodeattr"
 	"tailscale.com/types/opt"
 )
 
@@ -210,8 +211,8 @@ func makeSelfNodeWithRouteCheckEnabled(t *testing.T) tailcfg.NodeView {
 	t.Helper()
 	self := (&tailcfg.Node{
 		CapMap: tailcfg.NodeCapMap{
-			tailcfg.NodeAttrClientSideReachability:           nil,
-			tailcfg.NodeAttrClientSideReachabilityRouteCheck: nil,
+			nodeattr.ClientSideReachability:           nil,
+			nodeattr.ClientSideReachabilityRouteCheck: nil,
 		},
 	}).View()
 	if !netroutecheck.IsEnabled(self) {
